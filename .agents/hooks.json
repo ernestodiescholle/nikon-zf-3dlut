@@ -1,0 +1,17 @@
+{
+  "sapp-anti-brick-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if exist \"%LOCALAPPDATA%\\Programs\\Python\\Python313\\python.exe\" (\"%LOCALAPPDATA%\\Programs\\Python\\Python313\\python.exe\" scripts\\sapp_anti_brick_hook.py) else (python scripts\\sapp_anti_brick_hook.py)",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

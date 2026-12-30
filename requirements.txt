@@ -1,0 +1,3 @@
+# Windows 编译 ZFLUT.BIN / V8.0.0 常驻桩 / SAPP 工具仅需 Python 3 标准库（已内置 GCC 15.2.1 工具链，0 第三方依赖）。
+# 如需重新生成抗锯齿 PNG 图标（gen_smooth_pc_lut_png.py）或运行 zf-qemu 截图转换，可选安装 Pillow：
+Pillow>=10.0.0
