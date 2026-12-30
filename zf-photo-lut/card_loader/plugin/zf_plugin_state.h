@@ -21,10 +21,11 @@
 #define ZFLUT_LV_MODE_OFF         1u /* Legacy alias: HW-LV + True 3D LUT Still */
 #define ZFLUT_LV_MODE_FAST        2u /* Legacy alias: Still 3D LUT Only */
 
-/* V7.0 Scheme A2 dual-hardware pipeline modes (numeric values match ZFLUT.CFG LV_MODE=0/1/2) */
-#define ZFLUT_MODE_DUAL_HW            0u /* MIPU_LV 0ms + MIPU Still 0ms (0% burst speed loss) */
-#define ZFLUT_MODE_HW_LV_3DLUT_STILL  1u /* 17^3 4x2 NEON 3D-LV + engine15e2 True 3D LUT Still JPEG */
-#define ZFLUT_MODE_STILL_3DLUT_ONLY   2u /* Both MIPU off + engine15e2 True 3D LUT Still JPEG */
+/* V7.0/V8.6.7 dual-hardware & hybrid pipeline modes (numeric values match ZFLUT.CFG LV_MODE=0..3) */
+#define ZFLUT_MODE_DUAL_HW                0u /* MIPU_LV 0ms + MIPU Still 0ms (0% burst speed loss) */
+#define ZFLUT_MODE_HW_LV_3DLUT_STILL      1u /* 17^3 4x2 NEON 3D-LV + engine15e2 True 3D LUT Still JPEG */
+#define ZFLUT_MODE_STILL_3DLUT_ONLY       2u /* Both MIPU off + engine15e2 True 3D LUT Still JPEG */
+#define ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL 3u /* MIPU_LV 0ms + True 3D LUT Still (+ C15/C30 HSFC HW Still) */
 
 #define ZFLUT_SHORTCUT_OFF     0u
 #define ZFLUT_SHORTCUT_FN_DIAL 1u
@@ -445,12 +446,11 @@ typedef struct {
     char        last_saved_cfg_v840[320];
     uint8_t     lv_leak_cache_raw[8896] __attribute__((aligned(64)));
 
-    /* V8.4.4/V8.4.8: Dynamic Still FX WBWA scratches (JPEG0 & JPEG1) + dedicated Still LV3D 9K scratches */
+    /* V8.4.4/V8.5.1: Dynamic Still FX WBWA scratches (JPEG0 & JPEG1) + dedicated Still LV3D 18K scratches */
     void       *still_sc1_obj;
     uint8_t    *still_sc1_ptr;
     void       *still_sc0_obj;
     uint8_t    *still_sc0_ptr;
-    uint8_t     still_lv3d_scratch_raw[2][9280] __attribute__((aligned(64)));
 
     /* V8.4.5: Partitioned 16-slot Still dedup (8 Full-Res + 8 Sub-Res), 151 cadence ring & FE S0 save */
     ZfDedupEntry      dedup_v845[ZFLUT_DEDUP_V845_SLOTS];
@@ -473,6 +473,22 @@ typedef struct {
     uint64_t          lv_shadow_wbwa_base;
     uint32_t          lv_shadow_slot_bytes;
     uint32_t          lv_shadow_slot_count;
+
+    /* V8.5.1: Per-JPEG-engine 24MP telemetry (distinguishes JPEG0 3000ms vs JPEG1 1000ms hold times) */
+    volatile uint32_t jpeg0_full_hits;
+    volatile uint32_t jpeg0_full_max_us;
+    volatile uint32_t jpeg1_full_hits;
+    volatile uint32_t jpeg1_full_max_us;
+    volatile uint64_t lut_job_t0_v851[ZFLUT_DEDUP_V845_SLOTS];
+
+    /* V8.6.0: True 33^3 fused Still telemetry & runtime DCZID_EL0 cache */
+    volatile uint32_t s33_still_hits;
+    volatile uint32_t fused_still_hits;
+    volatile uint32_t dczid_el0;
+
+    /* V8.6.9: Nikon native Film Grain (PID 0x79, item 0x2d52) vtbl[3] hook */
+    uint32_t          pad_v869;
+    uint64_t          orig_native_grain_avail_va;
 } ZfPluginState;
 
 _Static_assert(__builtin_offsetof(ZfPluginState, slots) == 0x260u, "slots offset mismatch");
@@ -542,6 +558,7 @@ typedef struct {
     volatile uint32_t still_lv3d_busy[2];
     volatile uint32_t burst_cache_fallback_hits;
     volatile uint32_t dedup_wait_hits;
+    volatile uint32_t still_part_in_flight[2]; /* [0]=Full-Res >=2000, [1]=Sub-Res <2000 active workers */
 } ZfPluginSync;
 
 _Static_assert(sizeof(ZfPluginSync) <= 512u, "ZfPluginSync exceeds 512B WBWA cave");
@@ -574,6 +591,7 @@ int32_t zf_lut_export_diag_log(void);
 void zf_lut_ensure_defaults(void);
 void zf_lut_refresh_summary(void);
 void zf_lut_rebuild_picker_rows(void);
+void zf_lut_sync_leak_picker_rows(void);
 void zf_lut_attach_native_menu(void);
 int  zf_lut_is_pc_locked(void);
 void zf_lut_sync_pc_exclusivity(void);

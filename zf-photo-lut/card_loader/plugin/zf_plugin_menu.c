@@ -34,19 +34,15 @@
 #define ZF_STR_LEAK_TITLE    0x6446u
 #define ZF_STR_LEAK_SUMMARY  0x6447u
 #define ZF_STR_LEAK_SUBTITLE 0x6448u
-#define ZF_STR_DATE_TITLE    0x6449u
-#define ZF_STR_DATE_SUMMARY  0x644au
-#define ZF_STR_DATE_SUBTITLE 0x644bu
+#define ZF_STR_LV_HW3D     0x644cu
 #define ZF_STR_MIST_OPT_BASE 0x6450u /* 0x6450..0x6459: 10 mist+HDF choices */
 #define ZF_STR_GRAIN_OPT_BASE 0x6460u /* 0x6460..0x6466: 7 negative-film grain choices */
 #define ZF_STR_LEAK_OPT_BASE  0x6470u /* 0x6470..0x6478: 9 random light leak choices (Still + LV) */
-#define ZF_STR_DATE_OPT_BASE  0x6480u /* 0x6480..0x6484: 5 quartz date stamp choices */
 
 #define ZF_ITEM_3DLUT_ROW    0x5f00u
 #define ZF_ITEM_MIST_ROW     0x5f01u
 #define ZF_ITEM_GRAIN_ROW    0x5f02u
 #define ZF_ITEM_LEAK_ROW     0x5f03u
-#define ZF_ITEM_DATE_ROW     0x5f04u
 #define ZF_ITEM_CHOICE_0     0x5f10u
 #define ZF_ITEM_CHOICE_1     0x5f11u
 #define ZF_ITEM_CHOICE_32    0x5f30u
@@ -59,7 +55,6 @@
 #define ZF_ITEM_MIST_OPT0    0x5f50u /* 0x5f50..0x5f59 */
 #define ZF_ITEM_GRAIN_OPT0   0x5f60u /* 0x5f60..0x5f66 */
 #define ZF_ITEM_LEAK_OPT0    0x5f70u /* 0x5f70..0x5f78 */
-#define ZF_ITEM_DATE_OPT0    0x5f80u /* 0x5f80..0x5f84 */
 
 #define ZF_LUT_PICKER_PID         0x061cu
 #define ZF_LUT_PICKER_PID_STOCK   0x061cu
@@ -70,8 +65,6 @@
 #define ZF_GRAIN_PICKER_PID_ZFMODS 0x06a0u
 #define ZF_LEAK_PICKER_PID_STOCK  0x061fu
 #define ZF_LEAK_PICKER_PID_ZFMODS 0x06a1u
-#define ZF_DATE_PICKER_PID_STOCK  0x0620u
-#define ZF_DATE_PICKER_PID_ZFMODS 0x06a2u
 
 /* Stock Nikon Zf C3.01 Menu RW RAM & ROM constants */
 #define PHOTO_PT_FIELD_VA     0x0000000a028cfb20ull
@@ -83,6 +76,8 @@
 #define SET_PC_VTBL3_VA       0x0000000a028eadf8ull /* Set Picture Control (pid=0x53, item=0x29cb, rule 0x30) */
 #define MNG_PC_VTBL3_VA       0x0000000a028eb0a0ull /* Manage Picture Control (pid=0x64, item=0x29ed, rule 0x4d) */
 #define HLG_PC_VTBL3_VA       0x0000000a028eb2a8ull /* Set Picture Control HLG (pid=0x6b, item=0x2ca8, rule 0x51) */
+#define ZF_ITEM_NATIVE_GRAIN_ROW  0x2d52u /* Photo Shooting Menu row 26: Film grain options (pid=0x79, rule 0x5d) */
+#define NATIVE_GRAIN_VTBL3_VA     0x0000000a028eb5a0ull
 #define ZF_AVAIL_REASON_VA    0x0000000a028315a0ull /* Updated by 0x403a755c; 0x183 = generic unavailable */
 #define LCD_IMENU_EVENT_VA        0x0000000a02840e48ull /* SM 0x0a02840e20 +0x28 on_event (orig 0x40459828) */
 #define LCD_IMENU_SUBSTATE_VA     0x0000000a02840e70ull /* u32: 0 = 12-tile grid */
@@ -100,8 +95,6 @@
 #define GRAIN_REG_ZFMODS_VA   0x0000000a02921058ull
 #define LEAK_REG_STOCK_VA     0x0000000a0291dff8ull
 #define LEAK_REG_ZFMODS_VA    0x0000000a029210b8ull
-#define DATE_REG_STOCK_VA     0x0000000a0291e058ull
-#define DATE_REG_ZFMODS_VA    0x0000000a02921118ull
 #define STOCK_PAGE_PARENT_VA  0x0000000a028f94b8ull
 
 typedef uint32_t (*zf_page_avail_fn)(void *page);
@@ -131,6 +124,7 @@ typedef uint32_t (*zf_eval_avail_rule_fn)(uint32_t rule_id, void *page);
 #define ZF_ORIG_SET_PC_AVAIL  ((zf_page_avail_fn)0x405f383cull)
 #define ZF_ORIG_MNG_PC_AVAIL  ((zf_page_avail_fn)0x405f4b84ull)
 #define ZF_ORIG_HLG_PC_AVAIL  ((zf_page_avail_fn)0x40606c84ull)
+#define ZF_ORIG_NATIVE_GRAIN_AVAIL ((zf_page_avail_fn)0x405fca84ull)
 #define ZF_EVAL_AVAIL_RULE        ((zf_eval_avail_rule_fn)0x403a755cull)
 #define ZF_ORIG_LCD_IMENU_EVENT   ((zf_imenu_event_fn)0x40459828ull)
 #define ZF_ORIG_EVF_IMENU_EVENT   ((zf_imenu_event_fn)0x40493b9cull)
@@ -169,6 +163,8 @@ static const uint16_t k_str_lv_fast_en[]  = u"Mode: 3D-LV + 3D Still";
 static const uint16_t k_str_lv_fast_zh[]  = u"\u6a21\u5f0f: \u5b9e\u65f63D+\u771f3D"; /* 模式: 实时3D+真3D */
 static const uint16_t k_str_lv_off_en[]   = u"Mode: Still 3D LUT";
 static const uint16_t k_str_lv_off_zh[]   = u"\u6a21\u5f0f: \u4ec5\u62cd\u71673D"; /* 模式: 仅拍照3D */
+static const uint16_t k_str_lv_hw3d_en[]  = u"Mode: HW-LV + 3D Still";
+static const uint16_t k_str_lv_hw3d_zh[]  = u"\u6a21\u5f0f: MIPU+\u771f3D"; /* 模式: MIPU+真3D */
 static const uint16_t k_str_ro_off_en[]   = u"Auto-Save CFG: ON";
 static const uint16_t k_str_ro_off_zh[]   = u"\u81ea\u52a8\u4fdd\u5b58\u914d\u7f6e: \u5f00"; /* 自动保存配置: 开 */
 static const uint16_t k_str_ro_on_en[]    = u"Auto-Save CFG: RO";
@@ -208,10 +204,6 @@ static const uint16_t k_str_leak_title_en[]  = u"Light Leak";
 static const uint16_t k_str_leak_title_zh[]  = u"\u968f\u673a\u6d41\u5149"; /* 随机流光 */
 static const uint16_t k_str_leak_sub_en[]    = u"Select Light Leak";
 static const uint16_t k_str_leak_sub_zh[]    = u"\u9009\u62e9\u968f\u673a\u6d41\u5149"; /* 选择随机流光 */
-static const uint16_t k_str_date_title_en[]  = u"Date Stamp";
-static const uint16_t k_str_date_title_zh[]  = u"\u65e5\u671f\u6c34\u5370"; /* 日期水印 */
-static const uint16_t k_str_date_sub_en[]    = u"Select Date Stamp";
-static const uint16_t k_str_date_sub_zh[]    = u"\u9009\u62e9\u65e5\u671f\u6c34\u5370"; /* 选择日期水印 */
 
 static const uint16_t *const k_mist_opts[ZF_PHOTO_FX_MIST_COUNT][2] = {
     { u"Off",            u"\u5173\u95ed" },              /* 关闭 */
@@ -284,22 +276,6 @@ static const uint16_t *const k_leak_short[ZF_PHOTO_FX_LEAK_COUNT][2] = {
     { u"LVRet",  u"\u5b9e\u5f69\u5149" },                 /* 实彩光 (6u) */
 };
 
-static const uint16_t *const k_date_opts[ZF_PHOTO_FX_DATE_COUNT][2] = {
-    { u"Off",            u"\u5173\u95ed" },              /* 关闭 */
-    { u"'YY MM DD",      u"'YY MM DD" },
-    { u"YYYY.MM.DD",     u"YYYY.MM.DD" },
-    { u"MM DD 'YY",      u"MM DD 'YY" },
-    { u"'YY MM DD HH:MM",u"'YY MM DD HH:MM" },
-};
-
-static const uint16_t *const k_date_short[ZF_PHOTO_FX_DATE_COUNT][2] = {
-    { u"Off",   u"\u5173\u95ed" },                       /* 关闭 */
-    { u"'YYMD", u"'YYMD" },
-    { u"Y.M.D", u"Y.M.D" },
-    { u"MD'YY", u"MD'YY" },
-    { u"DT+TM", u"\u65e5\u671f\u65f6" },                 /* 日期时 */
-};
-
 static uint32_t utf16_bytes(const uint16_t *s)
 {
     uint32_t n = 0;
@@ -311,24 +287,20 @@ extern const uint32_t zf_lut_picker_header[85];
 extern const uint32_t zf_mist_picker_header[85];
 extern const uint32_t zf_grain_picker_header[85];
 extern const uint32_t zf_leak_picker_header[85];
-extern const uint32_t zf_date_picker_header[85];
 extern const ZfMenuEvent zf_lut_picker_evg[16];
 extern const ZfMenuEvent zf_lut_picker_evg_stay[16];
 extern const ZfMenuEvent zf_mist_picker_evg[16];
 extern const ZfMenuEvent zf_grain_picker_evg[16];
 extern const ZfMenuEvent zf_leak_picker_evg[16];
-extern const ZfMenuEvent zf_date_picker_evg[16];
 extern const ZfMenuRow zf_lut_photo_row0;
 extern const ZfMenuRow zf_mist_photo_row;
 extern const ZfMenuRow zf_grain_photo_row;
 extern const ZfMenuRow zf_leak_photo_row;
-extern const ZfMenuRow zf_date_photo_row;
 extern const ZfMenuEvent zf_lut_photo_evg0[16];
 extern const uint64_t zf_lut_picker_vtbl[5];
 extern const uint64_t zf_mist_picker_vtbl[5];
 extern const uint64_t zf_grain_picker_vtbl[5];
 extern const uint64_t zf_leak_picker_vtbl[5];
-extern const uint64_t zf_date_picker_vtbl[5];
 
 static void __attribute__((noinline)) set_picker_row(ZfMenuRow *r, uint32_t str_id, uint32_t item_id)
 {
@@ -359,8 +331,9 @@ static uint32_t current_shortcut_str_id(const ZfPluginState *st)
 
 static uint32_t current_lv_str_id(const ZfPluginState *st)
 {
-    if (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL) return ZF_STR_LV_FAST;
-    if (st->lv_mode == ZFLUT_MODE_STILL_3DLUT_ONLY)  return ZF_STR_LV_OFF;
+    if (st->lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) return ZF_STR_LV_HW3D;
+    if (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL)      return ZF_STR_LV_FAST;
+    if (st->lv_mode == ZFLUT_MODE_STILL_3DLUT_ONLY)       return ZF_STR_LV_OFF;
     return ZF_STR_LV_ON;
 }
 
@@ -420,6 +393,18 @@ void zf_lut_rebuild_picker_rows(void)
     st->picker_pt.meta_ptr = 0x0000000043cac3c8ull;
     st->picker_pt.meta_cnt = 3ull;
     st->picker_row_count   = row;
+    __sync_synchronize();
+}
+
+void zf_lut_sync_leak_picker_rows(void)
+{
+    ZfPluginState *st = zf_lut_state();
+    uint32_t count;
+    if (st->leak_pt.rows == 0ull) return;
+    count = (__atomic_load_n(&st->lv_mode, __ATOMIC_ACQUIRE) == ZFLUT_MODE_DUAL_HW)
+        ? ZF_PHOTO_FX_LEAK_COUNT
+        : (ZF_PHOTO_FX_LEAK_RETRO + 1u);
+    st->leak_pt.rect0 = 0x02c40074004c0000ull | (uint64_t)count;
     __sync_synchronize();
 }
 
@@ -501,20 +486,13 @@ void zf_lut_str_lookup_c(uint32_t lang_id, uint32_t str_id,
         ptr = k_leak_short[(lk <= ZF_PHOTO_FX_LEAK_MAX) ? lk : 0u][is_zh];
     } else if (str_id >= ZF_STR_LEAK_OPT_BASE && str_id <= ZF_STR_LEAK_OPT_BASE + ZF_PHOTO_FX_LEAK_MAX) {
         ptr = k_leak_opts[str_id - ZF_STR_LEAK_OPT_BASE][is_zh];
-    } else if (str_id == ZF_STR_DATE_TITLE) {
-        ptr = is_zh ? k_str_date_title_zh : k_str_date_title_en;
-    } else if (str_id == ZF_STR_DATE_SUBTITLE) {
-        ptr = is_zh ? k_str_date_sub_zh : k_str_date_sub_en;
-    } else if (str_id == ZF_STR_DATE_SUMMARY) {
-        uint32_t dt = zf_photo_fx_date_get();
-        ptr = k_date_short[(dt <= ZF_PHOTO_FX_DATE_MAX) ? dt : 0u][is_zh];
-    } else if (str_id >= ZF_STR_DATE_OPT_BASE && str_id <= ZF_STR_DATE_OPT_BASE + ZF_PHOTO_FX_DATE_MAX) {
-        ptr = k_date_opts[str_id - ZF_STR_DATE_OPT_BASE][is_zh];
     } else {
         if (str_id == ZF_STR_LV_TOGGLE) {
             str_id = current_lv_str_id(st);
         }
-        if (str_id >= ZF_STR_TITLE && str_id < ZF_STR_TITLE + 16u) {
+        if (str_id == ZF_STR_LV_HW3D) {
+            ptr = is_zh ? k_str_lv_hw3d_zh : k_str_lv_hw3d_en;
+        } else if (str_id >= ZF_STR_TITLE && str_id < ZF_STR_TITLE + 16u) {
             const uint16_t *t = k_base_str[str_id - ZF_STR_TITLE][is_zh];
             if (t) ptr = t;
         }
@@ -556,13 +534,33 @@ static void apply_photo_menu_pc_lock(void *page)
         ZF_MENU_SET_ENABLED(page, 0x29cbu, 1u); /* 设定优化校准 (incl. 尼康云创 Cloud PCs) */
         ZF_MENU_SET_ENABLED(page, 0x29edu, 1u); /* 管理优化校准 */
         ZF_MENU_SET_ENABLED(page, 0x2ca8u, 1u); /* 设定优化校准(HLG) */
-        return;
+    } else {
+        /* NEVER call orig_set/orig_mng/orig_hlg with NULL (0x405f4b84 derefs NULL via 0x403bad80!).
+         * Rules 0x30 / 0x4d / 0x51 return 1=disabled, 0=enabled and never touch arg x1. */
+        ZF_MENU_SET_ENABLED(page, 0x29cbu, ZF_EVAL_AVAIL_RULE(0x30u, (void *)0) & 1u);
+        ZF_MENU_SET_ENABLED(page, 0x29edu, ZF_EVAL_AVAIL_RULE(0x4du, (void *)0) & 1u);
+        ZF_MENU_SET_ENABLED(page, 0x2ca8u, ZF_EVAL_AVAIL_RULE(0x51u, (void *)0) & 1u);
     }
-    /* NEVER call orig_set/orig_mng/orig_hlg with NULL (0x405f4b84 derefs NULL via 0x403bad80!).
-     * Rules 0x30 / 0x4d / 0x51 return 1=disabled, 0=enabled and never touch arg x1. */
-    ZF_MENU_SET_ENABLED(page, 0x29cbu, ZF_EVAL_AVAIL_RULE(0x30u, (void *)0) & 1u);
-    ZF_MENU_SET_ENABLED(page, 0x29edu, ZF_EVAL_AVAIL_RULE(0x4du, (void *)0) & 1u);
-    ZF_MENU_SET_ENABLED(page, 0x2ca8u, ZF_EVAL_AVAIL_RULE(0x51u, (void *)0) & 1u);
+    /* V8.6.6 Option B Mode-Aware Interlock:
+     * - Mode 0 (DUAL_HW): ALL FX enabled (0u).
+     * - Mode 1/2/3 (True 3D LUT): ONLY Mist/HDF <-> Film Grain mutually exclusive.
+     *   3D LUT and Random Light Leak are ALWAYS free (0u); Date Stamp removed in V8.6.8. */
+    {
+        int sw_lock = (__atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE) != ZFLUT_MODE_DUAL_HW) ? 1 : 0;
+        uint32_t m = zf_photo_fx_mist_get();
+        uint32_t g = zf_photo_fx_grain_get();
+        uint32_t nat = zf_photo_fx_native_grain_active();
+        ZF_MENU_SET_ENABLED(page, ZF_ITEM_MIST_ROW,  (sw_lock && m == 0u && g != 0u) ? 1u : 0u);
+        ZF_MENU_SET_ENABLED(page, ZF_ITEM_GRAIN_ROW, (g == 0u && (nat != 0u || (sw_lock && m != 0u))) ? 1u : 0u);
+        ZF_MENU_SET_ENABLED(page, ZF_ITEM_LEAK_ROW,  0u);
+        zf_lut_sync_leak_picker_rows();
+        /* V8.6.9: Bidirectional interlock Plugin Film Grain <-> Nikon Native Film Grain (all modes, zero deadlock) */
+        if (g != 0u && nat == 0u) {
+            ZF_MENU_SET_ENABLED(page, ZF_ITEM_NATIVE_GRAIN_ROW, 1u);
+        } else {
+            ZF_MENU_SET_ENABLED(page, ZF_ITEM_NATIVE_GRAIN_ROW, ZF_EVAL_AVAIL_RULE(0x5du, page) & 1u);
+        }
+    }
 }
 
 static uint32_t zf_lut_photo_menu_avail(void *page)
@@ -619,6 +617,54 @@ static uint32_t zf_lut_hlg_pc_is_disabled(void *arg)
         ? (zf_page_avail_fn)(uintptr_t)st->orig_hlg_pc_avail_va
         : ZF_ORIG_HLG_PC_AVAIL;
     return orig_fn(arg);
+}
+
+static uint32_t zf_native_grain_is_disabled(void *arg)
+{
+    ZfPluginState *st = zf_lut_state();
+    zf_page_avail_fn orig_fn;
+    if (zf_photo_fx_grain_get() != 0u && zf_photo_fx_native_grain_active() == 0u) {
+        *(volatile uint32_t *)(uintptr_t)ZF_AVAIL_REASON_VA = 0x183u;
+        return 0u;
+    }
+    orig_fn = st->orig_native_grain_avail_va
+        ? (zf_page_avail_fn)(uintptr_t)st->orig_native_grain_avail_va
+        : ZF_ORIG_NATIVE_GRAIN_AVAIL;
+    return orig_fn(arg);
+}
+
+/* V8.6.6 Option B Bank-2 Page Registry vtbl[3] interlock hooks (0=UNAVAILABLE/GRAYED, 1=AVAILABLE).
+ * Mode 0 (DUAL_HW): always 1u; Mode 1/2 (True 3D LUT): ONLY Mist/HDF <-> Film Grain mutually exclusive.
+ * Never re-bind Nikon's 0x405b152c (Silent Mode lock). */
+static uint32_t zf_mist_picker_avail(void *arg)
+{
+    (void)arg;
+    if (__atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE) != ZFLUT_MODE_DUAL_HW &&
+        zf_photo_fx_mist_get() == 0u && zf_photo_fx_grain_get() != 0u) {
+        *(volatile uint32_t *)(uintptr_t)ZF_AVAIL_REASON_VA = 0x183u;
+        return 0u;
+    }
+    return 1u;
+}
+
+static uint32_t zf_grain_picker_avail(void *arg)
+{
+    (void)arg;
+    if (zf_photo_fx_grain_get() == 0u &&
+        (zf_photo_fx_native_grain_active() != 0u ||
+         (__atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE) != ZFLUT_MODE_DUAL_HW &&
+          zf_photo_fx_mist_get() != 0u))) {
+        *(volatile uint32_t *)(uintptr_t)ZF_AVAIL_REASON_VA = 0x183u;
+        return 0u;
+    }
+    return 1u;
+}
+
+static uint32_t zf_leak_picker_avail(void *arg)
+{
+    (void)arg;
+    zf_lut_sync_leak_picker_rows();
+    return 1u;
 }
 
 /* Photo Color EVF PC: 0x0f (SDR), 0x4e (HLG)
@@ -745,11 +791,18 @@ static uint64_t zf_lut_photo_menu_refresh(void *page)
     }
     zf_lut_refresh_summary();
 
+    if (zf_photo_fx_grain_get() != 0u && zf_photo_fx_native_grain_active() != 0u) {
+        zf_photo_fx_grain_set(0u);
+    }
+    if (__atomic_load_n(&st->lv_mode, __ATOMIC_ACQUIRE) != ZFLUT_MODE_DUAL_HW &&
+        ZF_PHOTO_FX_LEAK_IS_LV(zf_photo_fx_state()->leak_mode)) {
+        zf_photo_fx_leak_set(ZF_PHOTO_FX_LEAK_BASE_TIER(zf_photo_fx_state()->leak_mode));
+    }
+
     set_summary_cell(page, ZF_ITEM_3DLUT_ROW, ZF_STR_SUMMARY);
     set_summary_cell(page, ZF_ITEM_MIST_ROW,  ZF_STR_MIST_SUMMARY);
     set_summary_cell(page, ZF_ITEM_GRAIN_ROW, ZF_STR_GRAIN_SUMMARY);
     set_summary_cell(page, ZF_ITEM_LEAK_ROW,  ZF_STR_LEAK_SUMMARY);
-    set_summary_cell(page, ZF_ITEM_DATE_ROW,  ZF_STR_DATE_SUMMARY);
     apply_photo_menu_pc_lock(page);
     return ret;
 }
@@ -904,16 +957,19 @@ static void zf_grain_picker_on_open(void *page)
 
 static void zf_leak_picker_on_open(void *page)
 {
-    uint32_t lk = zf_photo_fx_leak_get();
-    uint32_t active_item = ZF_ITEM_LEAK_OPT0 + ((lk <= ZF_PHOTO_FX_LEAK_MAX) ? lk : 0u);
-    if (ZF_MENU_IS_RESTORE() != 1) ZF_MENU_FOCUS_ITEM(page, active_item);
-    ZF_MENU_CHECK_ITEM(page, active_item, 1u);
-}
-
-static void zf_date_picker_on_open(void *page)
-{
-    uint32_t dt = zf_photo_fx_date_get();
-    uint32_t active_item = ZF_ITEM_DATE_OPT0 + ((dt <= ZF_PHOTO_FX_DATE_MAX) ? dt : 0u);
+    uint32_t lv_mode = __atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE);
+    uint32_t max_lk = (lv_mode == ZFLUT_MODE_DUAL_HW)
+        ? ZF_PHOTO_FX_LEAK_MAX
+        : ZF_PHOTO_FX_LEAK_RETRO;
+    uint32_t raw_lk = zf_photo_fx_state()->leak_mode;
+    uint32_t lk;
+    uint32_t active_item;
+    zf_lut_sync_leak_picker_rows();
+    if (raw_lk > max_lk) {
+        zf_photo_fx_leak_set(ZF_PHOTO_FX_LEAK_BASE_TIER(raw_lk));
+    }
+    lk = zf_photo_fx_leak_get();
+    active_item = ZF_ITEM_LEAK_OPT0 + ((lk <= max_lk) ? lk : 0u);
     if (ZF_MENU_IS_RESTORE() != 1) ZF_MENU_FOCUS_ITEM(page, active_item);
     ZF_MENU_CHECK_ITEM(page, active_item, 1u);
 }
@@ -965,7 +1021,7 @@ static void zf_grain_picker_on_select(void *ctx)
 static void zf_leak_picker_on_select(void *ctx)
 {
     const uint8_t *page, *pt, *rows;
-    uint32_t total_rows, scroll, cursor, row_idx, item_id;
+    uint32_t total_rows, scroll, cursor, row_idx, item_id, max_rows;
     if (!ctx) return;
     page = *(const uint8_t *const *)ctx;
     if (!page) return;
@@ -975,33 +1031,14 @@ static void zf_leak_picker_on_select(void *ctx)
     if (!pt) return;
     rows = *(const uint8_t *const *)(pt + 16u);
     total_rows = *(const uint16_t *)(pt + 32u);
+    max_rows = (__atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE) == ZFLUT_MODE_DUAL_HW)
+        ? ZF_PHOTO_FX_LEAK_COUNT
+        : (ZF_PHOTO_FX_LEAK_RETRO + 1u);
     row_idx = scroll + cursor;
-    if (!rows || row_idx >= total_rows || total_rows > ZF_PHOTO_FX_LEAK_COUNT) return;
+    if (!rows || row_idx >= total_rows || total_rows > max_rows) return;
     item_id = *(const uint32_t *)(rows + row_idx * 44u + 24u);
-    if (item_id >= ZF_ITEM_LEAK_OPT0 && item_id <= ZF_ITEM_LEAK_OPT0 + ZF_PHOTO_FX_LEAK_MAX) {
+    if (item_id >= ZF_ITEM_LEAK_OPT0 && item_id < ZF_ITEM_LEAK_OPT0 + max_rows) {
         zf_photo_fx_leak_set(item_id - ZF_ITEM_LEAK_OPT0);
-        zf_lut_save_config_now();
-    }
-}
-
-static void zf_date_picker_on_select(void *ctx)
-{
-    const uint8_t *page, *pt, *rows;
-    uint32_t total_rows, scroll, cursor, row_idx, item_id;
-    if (!ctx) return;
-    page = *(const uint8_t *const *)ctx;
-    if (!page) return;
-    pt = *(const uint8_t *const *)(page + 80u);
-    scroll = *(const uint16_t *)(page + 88u);
-    cursor = *(const uint16_t *)(page + 50u);
-    if (!pt) return;
-    rows = *(const uint8_t *const *)(pt + 16u);
-    total_rows = *(const uint16_t *)(pt + 32u);
-    row_idx = scroll + cursor;
-    if (!rows || row_idx >= total_rows || total_rows > ZF_PHOTO_FX_DATE_COUNT) return;
-    item_id = *(const uint32_t *)(rows + row_idx * 44u + 24u);
-    if (item_id >= ZF_ITEM_DATE_OPT0 && item_id <= ZF_ITEM_DATE_OPT0 + ZF_PHOTO_FX_DATE_MAX) {
-        zf_photo_fx_date_set(item_id - ZF_ITEM_DATE_OPT0);
         zf_lut_save_config_now();
     }
 }
@@ -1039,9 +1076,9 @@ static void register_picker_slot(uint64_t reg_va, uint32_t pid, const uint64_t *
     reg[11] = 0ull;
 }
 
-/* Dynamically splice Photo Shooting Menu (+3 rows: 3D LUT / Mist Filter / Film Grain)
- * and register Pickers into unused Page Registry slots (0x061c..0x061e on Stock;
- * 0x069e..0x06a0 on zf-mods so existing zf-mods slots stay 100% untouched!). */
+/* Dynamically splice Photo Shooting Menu (+4 rows: 3D LUT / Mist Filter / Film Grain / Light Leak)
+ * and register Pickers into unused Page Registry slots (0x061c..0x061f on Stock;
+ * 0x069e..0x06a1 on zf-mods so zf-mods 0x0620 Date Stamp and other slots stay 100% untouched!). */
 void zf_lut_attach_native_menu(void)
 {
     ZfPluginState *st = zf_lut_state();
@@ -1050,16 +1087,19 @@ void zf_lut_attach_native_menu(void)
     uint64_t cur_evgs_va = *(const uint64_t *)(pt + 8u);
     uint32_t cur_count   = *(const uint16_t *)(pt + 16u);
     uint64_t cur_vtbl4   = *(const uint64_t *)(uintptr_t)PHOTO_VTBL4_VA;
-    uint64_t stock_slot_q0 = *(const uint64_t *)(uintptr_t)PICKER_REG_STOCK_VA;
-    uint32_t chosen_pid, mist_pid, grain_pid, leak_pid, date_pid;
-    uint64_t chosen_reg_va, mist_reg_va, grain_reg_va, leak_reg_va, date_reg_va;
+    uint64_t stock_slots_or = *(const uint64_t *)(uintptr_t)PICKER_REG_STOCK_VA |
+                              *(const uint64_t *)(uintptr_t)MIST_REG_STOCK_VA |
+                              *(const uint64_t *)(uintptr_t)GRAIN_REG_STOCK_VA |
+                              *(const uint64_t *)(uintptr_t)LEAK_REG_STOCK_VA;
+    uint32_t chosen_pid, mist_pid, grain_pid, leak_pid;
+    uint64_t chosen_reg_va, mist_reg_va, grain_reg_va, leak_reg_va;
     const uint8_t *src_rows;
     const uint64_t *src_evgs;
     uint8_t *dst_rows;
     uint32_t i;
 
     if (cur_rows_va < 0x40000000ull || cur_evgs_va < 0x40000000ull ||
-        cur_count < 40u || cur_count + 5u > ZFLUT_MAX_PHOTO_ROWS ||
+        cur_count < 40u || cur_count + 4u > ZFLUT_MAX_PHOTO_ROWS ||
         cur_rows_va == (uint64_t)(uintptr_t)st->spliced_photo_rows_v64) {
         cur_rows_va = STOCK_PHOTO_ROWS_VA;
         cur_evgs_va = STOCK_PHOTO_EVGS_VA;
@@ -1073,7 +1113,7 @@ void zf_lut_attach_native_menu(void)
         st->orig_photo_refresh_va = (uint64_t)(uintptr_t)ZF_ORIG_PHOTO_REFRESH;
     }
 
-    if (stock_slot_q0 == 0ull) {
+    if (stock_slots_or == 0ull) {
         chosen_pid    = ZF_LUT_PICKER_PID_STOCK;
         chosen_reg_va = PICKER_REG_STOCK_VA;
         mist_pid      = ZF_MIST_PICKER_PID_STOCK;
@@ -1082,8 +1122,6 @@ void zf_lut_attach_native_menu(void)
         grain_reg_va  = GRAIN_REG_STOCK_VA;
         leak_pid      = ZF_LEAK_PICKER_PID_STOCK;
         leak_reg_va   = LEAK_REG_STOCK_VA;
-        date_pid      = ZF_DATE_PICKER_PID_STOCK;
-        date_reg_va   = DATE_REG_STOCK_VA;
     } else {
         chosen_pid    = ZF_LUT_PICKER_PID_ZFMODS;
         chosen_reg_va = PICKER_REG_ZFMODS_VA;
@@ -1093,8 +1131,6 @@ void zf_lut_attach_native_menu(void)
         grain_reg_va  = GRAIN_REG_ZFMODS_VA;
         leak_pid      = ZF_LEAK_PICKER_PID_ZFMODS;
         leak_reg_va   = LEAK_REG_ZFMODS_VA;
-        date_pid      = ZF_DATE_PICKER_PID_ZFMODS;
-        date_reg_va   = DATE_REG_ZFMODS_VA;
     }
 
     st->orig_photo_row_count = cur_count;
@@ -1102,7 +1138,7 @@ void zf_lut_attach_native_menu(void)
     st->mist_pid_used        = mist_pid;
     st->grain_pid_used       = grain_pid;
     st->leak_pid_used        = leak_pid;
-    st->date_pid_used        = date_pid;
+    st->date_pid_used        = 0u;
     st->edition_is_zfmods    = (cur_count != STOCK_PHOTO_COUNT ||
                                 st->orig_photo_refresh_va != (uint64_t)(uintptr_t)ZF_ORIG_PHOTO_REFRESH ||
                                 chosen_pid != ZF_LUT_PICKER_PID_STOCK) ? 1u : 0u;
@@ -1112,23 +1148,20 @@ void zf_lut_attach_native_menu(void)
         st->photo_evg1_dyn[i] = zf_lut_photo_evg0[i];
         st->photo_evg2_dyn[i] = zf_lut_photo_evg0[i];
         st->photo_evg3_dyn[i] = zf_lut_photo_evg0[i];
-        st->photo_evg4_dyn[i] = zf_lut_photo_evg0[i];
         if (st->photo_evg0_dyn[i].arg == ZF_LUT_PICKER_PID) st->photo_evg0_dyn[i].arg = chosen_pid;
         if (st->photo_evg1_dyn[i].arg == ZF_LUT_PICKER_PID) st->photo_evg1_dyn[i].arg = mist_pid;
         if (st->photo_evg2_dyn[i].arg == ZF_LUT_PICKER_PID) st->photo_evg2_dyn[i].arg = grain_pid;
         if (st->photo_evg3_dyn[i].arg == ZF_LUT_PICKER_PID) st->photo_evg3_dyn[i].arg = leak_pid;
-        if (st->photo_evg4_dyn[i].arg == ZF_LUT_PICKER_PID) st->photo_evg4_dyn[i].arg = date_pid;
     }
 
     src_rows = (const uint8_t *)(uintptr_t)cur_rows_va;
     src_evgs = (const uint64_t *)(uintptr_t)cur_evgs_va;
-    dst_rows = (uint8_t *)&st->spliced_photo_rows_v64[5];
+    dst_rows = (uint8_t *)&st->spliced_photo_rows_v64[4];
 
     st->spliced_photo_rows_v64[0] = zf_lut_photo_row0;
     st->spliced_photo_rows_v64[1] = zf_mist_photo_row;
     st->spliced_photo_rows_v64[2] = zf_grain_photo_row;
     st->spliced_photo_rows_v64[3] = zf_leak_photo_row;
-    st->spliced_photo_rows_v64[4] = zf_date_photo_row;
     for (i = 0u; i < cur_count * 44u; ++i) {
         dst_rows[i] = src_rows[i];
     }
@@ -1137,9 +1170,8 @@ void zf_lut_attach_native_menu(void)
     st->spliced_photo_evgs_v64[1] = (uint64_t)(uintptr_t)st->photo_evg1_dyn;
     st->spliced_photo_evgs_v64[2] = (uint64_t)(uintptr_t)st->photo_evg2_dyn;
     st->spliced_photo_evgs_v64[3] = (uint64_t)(uintptr_t)st->photo_evg3_dyn;
-    st->spliced_photo_evgs_v64[4] = (uint64_t)(uintptr_t)st->photo_evg4_dyn;
     for (i = 0u; i < cur_count; ++i) {
-        st->spliced_photo_evgs_v64[5u + i] = src_evgs[i];
+        st->spliced_photo_evgs_v64[4u + i] = src_evgs[i];
     }
 
     zf_lut_rebuild_picker_rows();
@@ -1152,13 +1184,11 @@ void zf_lut_attach_native_menu(void)
     build_simple_picker(&st->leak_pt, st->leak_rows, st->leak_evgs,
                         zf_leak_picker_header, zf_leak_picker_evg,
                         ZF_STR_LEAK_OPT_BASE, ZF_ITEM_LEAK_OPT0, ZF_PHOTO_FX_LEAK_COUNT);
-    build_simple_picker(&st->date_pt, st->date_rows, st->date_evgs,
-                        zf_date_picker_header, zf_date_picker_evg,
-                        ZF_STR_DATE_OPT_BASE, ZF_ITEM_DATE_OPT0, ZF_PHOTO_FX_DATE_COUNT);
+    zf_lut_sync_leak_picker_rows();
 
     *(uint64_t *)(pt + 0u) = (uint64_t)(uintptr_t)st->spliced_photo_rows_v64;
     *(uint64_t *)(pt + 8u) = (uint64_t)(uintptr_t)st->spliced_photo_evgs_v64;
-    *(uint16_t *)(pt + 16u) = (uint16_t)(cur_count + 5u);
+    *(uint16_t *)(pt + 16u) = (uint16_t)(cur_count + 4u);
 
     hook_rw_vtbl_slot(PHOTO_VTBL3_VA,
                       (uint64_t)(uintptr_t)&zf_lut_photo_menu_avail,
@@ -1177,6 +1207,10 @@ void zf_lut_attach_native_menu(void)
                       (uint64_t)(uintptr_t)&zf_lut_hlg_pc_is_disabled,
                       (uint64_t)(uintptr_t)ZF_ORIG_HLG_PC_AVAIL,
                       &st->orig_hlg_pc_avail_va);
+    hook_rw_vtbl_slot(NATIVE_GRAIN_VTBL3_VA,
+                      (uint64_t)(uintptr_t)&zf_native_grain_is_disabled,
+                      (uint64_t)(uintptr_t)ZF_ORIG_NATIVE_GRAIN_AVAIL,
+                      &st->orig_native_grain_avail_va);
     hook_rw_vtbl_slot(LCD_IMENU_EVENT_VA,
                       (uint64_t)(uintptr_t)&zf_lcd_imenu_on_event,
                       (uint64_t)(uintptr_t)ZF_ORIG_LCD_IMENU_EVENT,
@@ -1194,7 +1228,6 @@ void zf_lut_attach_native_menu(void)
     register_picker_slot(mist_reg_va,   mist_pid,   zf_mist_picker_vtbl, &st->mist_pt);
     register_picker_slot(grain_reg_va,  grain_pid,  zf_grain_picker_vtbl, &st->grain_pt);
     register_picker_slot(leak_reg_va,   leak_pid,   zf_leak_picker_vtbl, &st->leak_pt);
-    register_picker_slot(date_reg_va,   date_pid,   zf_date_picker_vtbl, &st->date_pt);
     __sync_synchronize();
 }
 
@@ -1221,12 +1254,6 @@ const ZfMenuRow zf_grain_photo_row = {
 const ZfMenuRow zf_leak_photo_row = {
     ZF_STR_LEAK_TITLE, 0xffffu, 0xffffu, 0u,
     0x00101041u, 0xffffu, ZF_ITEM_LEAK_ROW, 0x00040004u,
-    0xffffffffu, 0xffffffffu, 2u
-};
-
-const ZfMenuRow zf_date_photo_row = {
-    ZF_STR_DATE_TITLE, 0xffffu, 0xffffu, 0u,
-    0x00101041u, 0xffffu, ZF_ITEM_DATE_ROW, 0x00040004u,
     0xffffffffu, 0xffffffffu, 2u
 };
 
@@ -1388,7 +1415,7 @@ const uint64_t zf_mist_picker_vtbl[5] = {
     (uint64_t)(uintptr_t)&zf_mist_picker_on_open,
     0x405b1528ull,
     0x403bb174ull,
-    0ull,
+    (uint64_t)(uintptr_t)&zf_mist_picker_avail,
     0ull,
 };
 
@@ -1396,7 +1423,7 @@ const uint64_t zf_grain_picker_vtbl[5] = {
     (uint64_t)(uintptr_t)&zf_grain_picker_on_open,
     0x405b1528ull,
     0x403bb174ull,
-    0ull,
+    (uint64_t)(uintptr_t)&zf_grain_picker_avail,
     0ull,
 };
 
@@ -1408,22 +1435,6 @@ const uint32_t zf_leak_picker_header[85] = {
     0x00080052u, 0x00300245u, 0x00080052u, 0x00300245u,
     0x3au, 0x3au, 0x27u, 0x27u, 0x0e82u, 0u, 0u,
     ZF_STR_LEAK_SUBTITLE, 1u, 1u, 1u, 0u, 0u,
-    0x00420052u, 0x006a02cau, 0x00420052u, 0x006a02cau,
-    0x3au, 0x3au, 0u, 0u, 0x0d8fu, 0u, 0u,
-    0x03a5u, 4u, 0u, 0u, 0u, 0u,
-    0x0004028du, 0x003402cdu, 0x0004028du, 0x003402cdu,
-    0x17u, 0x17u, 0x0222u, 0x0222u, 0x0au, 0u, 0u,
-    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-};
-
-const uint32_t zf_date_picker_header[85] = {
-    0u, 6u, 0u, 0u, 0u, 0u,
-    0x0000004cu, 0x003802d0u, 0x0000004cu, 0x003802d0u,
-    0x27u, 0x27u, 0x27u, 0x27u, 7u, 0u, 0u,
-    ZF_STR_DATE_TITLE, 1u, 1u, 1u, 0u, 0u,
-    0x00080052u, 0x00300245u, 0x00080052u, 0x00300245u,
-    0x3au, 0x3au, 0x27u, 0x27u, 0x0e82u, 0u, 0u,
-    ZF_STR_DATE_SUBTITLE, 1u, 1u, 1u, 0u, 0u,
     0x00420052u, 0x006a02cau, 0x00420052u, 0x006a02cau,
     0x3au, 0x3au, 0u, 0u, 0x0d8fu, 0u, 0u,
     0x03a5u, 4u, 0u, 0u, 0u, 0u,
@@ -1451,37 +1462,10 @@ const ZfMenuEvent zf_leak_picker_evg[16] = {
     { 0x03dcu, 0ull,          0ull,          0x06c6u },
 };
 
-const ZfMenuEvent zf_date_picker_evg[16] = {
-    { 0x02a7u, 0x403baadcull, 0ull,          0x0001u },
-    { 0x02a8u, 0x403baae0ull, 0x403babacull, 0x06c6u },
-    { 0x02acu, 0x403baaa4ull, 0ull,          0x06c6u },
-    { 0x02adu, 0x403baabcull, 0ull,          0x06c6u },
-    { 0x02aeu, 0x403baad4ull, 0ull,          0x06c7u },
-    { 0x02afu, (uint64_t)(uintptr_t)&zf_date_picker_on_select, 0ull, 0x06c7u },
-    { 0x02b4u, (uint64_t)(uintptr_t)&zf_date_picker_on_select, 0ull, 0x06c7u },
-    { 0x02c6u, 0x403baaa4ull, 0x403bab94ull, 0x06c6u },
-    { 0x02c7u, 0x403baabcull, 0x403bab94ull, 0x06c6u },
-    { 0x02c8u, 0ull,          0x403bab8cull, 0x06c6u },
-    { 0x02c9u, 0x403baad4ull, 0x403bab94ull, 0x06c7u },
-    { 0x02d7u, (uint64_t)(uintptr_t)&zf_date_picker_on_select, 0ull, 0x06c7u },
-    { 0x02aau, 0x403bab6cull, 0x403babe8ull, 0x06c6u },
-    { 0x032fu, 0ull,          0ull,          0x06c7u },
-    { 0x02d9u, 0x403bab68ull, 0x403bac3cull, 0x0007u },
-    { 0x03dcu, 0ull,          0ull,          0x06c6u },
-};
-
 const uint64_t zf_leak_picker_vtbl[5] = {
     (uint64_t)(uintptr_t)&zf_leak_picker_on_open,
     0x405b1528ull,
     0x403bb174ull,
-    0ull,
-    0ull,
-};
-
-const uint64_t zf_date_picker_vtbl[5] = {
-    (uint64_t)(uintptr_t)&zf_date_picker_on_open,
-    0x405b1528ull,
-    0x403bb174ull,
-    0ull,
+    (uint64_t)(uintptr_t)&zf_leak_picker_avail,
     0ull,
 };

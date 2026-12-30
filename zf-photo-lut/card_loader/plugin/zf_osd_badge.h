@@ -71,6 +71,8 @@ void zf_osd_badge_fill_box(const ZfOsdBadgeSurface *s,
                            ZfYuva fill, ZfYuva border);
 
 void zf_osd_badge_sync(volatile ZfOsdBadgeState *state, const ZfOsdBadgeDraw *draw);
+void zf_osd_badge_sync_unit(volatile ZfOsdBadgeState *state, uint64_t disp_base,
+                            const ZfOsdBadgeDraw *draw);
 void zf_osd_badge_pre_flip(volatile ZfOsdBadgeState *state, uint64_t req, const ZfOsdBadgeDraw *draw);
 void zf_osd_badge_post_gfx(volatile ZfOsdBadgeState *state,
                            uint32_t disp_idx, uint32_t layer_mask, uint32_t buf_idx,

@@ -118,6 +118,43 @@ typedef struct {
 
 _Static_assert(sizeof(ZfLv3dLut) == 19968u, "ZfLv3dLut must be 19968 bytes");
 
+#define ZF_STILL33_GRID            33u
+#define ZF_STILL33_ENTRIES         (ZF_STILL33_GRID * ZF_STILL33_GRID * ZF_STILL33_GRID) /* 35,937 */
+#define ZF_STILL33_MAGIC           0x33334C5Au /* "ZL33" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t lut_cfg;                        /* (ctl.gen << 8) ^ (strength_pct & 0xffu) */
+    uint8_t  y1d[256];
+    uint8_t  table[ZF_STILL33_ENTRIES][4];   /* 143,748 B: { (uint8_t)(dy + 128), cb', cr', 0 } */
+    uint8_t  _pad[52];
+} __attribute__((aligned(64))) ZfStill33Lut;
+
+_Static_assert(sizeof(ZfStill33Lut) == 144064u, "ZfStill33Lut must be 144064 bytes");
+
+#define FX_G2D_MAX_W               6048u
+#define FX_G2D_Y_STR               6080u /* 6048 + 32B lookahead, 64B aligned */
+#define FX_G2D_UV_STR               768u /* 6048/8 + 12B lookahead, 64B aligned */
+
+typedef struct {
+    int8_t   y_h3[5][FX_G2D_Y_STR];   /* 30,400 B: 5-row L1D rolling horizontal-[1,2,1] Y noise */
+    int8_t   uv_cb[3][FX_G2D_UV_STR]; /*  2,304 B: 3-row L1D rolling horizontal-[1,2,1] Cb noise */
+    int8_t   uv_cr[3][FX_G2D_UV_STR]; /*  2,304 B: 3-row L1D rolling horizontal-[1,2,1] Cr noise */
+    int8_t   nf_blk[256];             /*    256 B: 64B-aligned Stage-1 fine-grain strip buffer (off-stack!) */
+    int8_t   v5_blk[288];             /*    288 B: 64B-aligned Stage-1 5-tap vertical strip buffer (off-stack!) */
+    uint8_t  lut_c[64];
+    uint8_t  lut_f[64];
+    uint8_t  lut_fc[64];
+    uint8_t  lut_uv[64];
+    int32_t  y_ready_max;
+    int32_t  uv_ready_max;
+    uint32_t eff_w;
+    uint32_t uv_nodes;
+    uint8_t  _pad[16];
+} __attribute__((aligned(64))) ZfGrain2dBank;
+
+_Static_assert(sizeof(ZfGrain2dBank) == 35840u, "ZfGrain2dBank must be 35840 bytes");
+
 typedef struct {
     int8_t   tile_l1[528];                             /* +0x00000: L1D-hot grain tile */
     uint16_t row_bloom_q4[FX_HDF_MAX_GW + 4u];         /* +0x00210: 520 B (Q4: 0..4080) */
@@ -129,19 +166,13 @@ typedef struct {
 _Static_assert(sizeof(ZfHdfScratch) == 103488u, "ZfHdfScratch must be 103488 bytes");
 
 typedef struct {
-    uint8_t         *y_buf;
-    uint8_t         *uv_buf;
-    uint32_t         w;
-    uint32_t         h;
-    uint32_t         ystride;
-    uint32_t         uvstride;
-    uint32_t         is_nv12;
-    uint32_t         r_start;
-    uint32_t         r_end;
-    uint32_t         fast_8x2;
-    const ZfLv3dLut *lv3d;
-    uint8_t         *work_9k;
-} ZfStillLv3dParams;
+    ZfHdfScratch  hdf;                                                          /* +0:       103,488 B */
+    uint8_t       leak_raw[sizeof(ZfHdfScratch)] __attribute__((aligned(64)));  /* +103,488: 103,488 B */
+    ZfGrain2dBank grain;                                                        /* +206,976:  35,328 B */
+    uint8_t       lut_work[18496] __attribute__((aligned(64)));                 /* +242,304:  18,496 B */
+} __attribute__((aligned(64))) ZfStillFusedScratch;
+
+_Static_assert(sizeof(ZfStillFusedScratch) <= 262144u, "ZfStillFusedScratch exceeds 256 KiB");
 
 typedef struct {
     uint16_t year;
@@ -170,8 +201,15 @@ typedef struct {
     uint32_t        leak_seed;
     uint32_t        is_bw;
     uint32_t        fast_grain;   /* bit0=force fast L1D grain, bit1=enable mid-shot preemption */
+    uint64_t        deadline_tick; /* Per-engine hard wall-clock deadline (JPEG1=t0+760ms, JPEG0=t0+2200ms) */
     ZfDateTimeLocal dt;
     ZfHdfScratch   *hdf_scratch;
+    const ZfStill33Lut  *s33_lut;       /* Non-NULL -> True 33^3 L2 LUT fused in same pass */
+    const ZfLv3dLut     *lv3d_lut;      /* Non-NULL -> 17^3 fallback if s33_lut == NULL */
+    uint32_t             r_start;
+    uint32_t             r_end;
+    uint32_t             lut_fast_8x2;
+    ZfStillFusedScratch *fused_scratch; /* Non-NULL -> dedicated per-engine fused scratch */
 } ZfStillFrameParams;
 
 #define ZF_LV_LEAK_GW              65u
@@ -302,6 +340,7 @@ typedef struct {
     volatile uint64_t vsync_latched_y_pa;
     uint32_t          shadow_wr_idx;
     volatile uint32_t shadow_grades;
+    volatile uint64_t last_lv_grade_tick;
 } ZfPhotoFxState;
 
 _Static_assert(sizeof(ZfPhotoFxState) <= ZF_PHOTO_FX_RAM_SIZE, "ZfPhotoFxState exceeds WBWA slot");
@@ -321,11 +360,13 @@ uint32_t zf_still_sample_fp(uint64_t cy_va, uint64_t cuv_va,
                             uint32_t w, uint32_t h,
                             uint32_t ystride, uint32_t uvstride,
                             int is_nv12, int inv_first);
-int zf_still_try_grade_lv3d(uint8_t *y_ptr, uint8_t *uv_ptr,
-                            uint32_t w, uint32_t h,
-                            uint32_t y_stride, uint32_t uv_stride,
-                            uint32_t r_start, uint32_t r_end,
-                            uint32_t expected_lut_cfg, uint32_t fast_8x2);
+int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
+                             uint64_t y_pa, uint32_t w, uint32_t h,
+                             uint32_t y_stride, uint32_t uv_stride,
+                             uint32_t r_start, uint32_t r_end,
+                             uint32_t epoch, uint32_t lut_cfg,
+                             const ZfStill33Lut *s33, uint32_t fast_8x2,
+                             uint64_t job_t0, uint32_t *out_post_fp);
 void zf_photo_fx_init(void);
 void zf_photo_fx_attach_gfx_hook(void);
 void zf_photo_fx_tick(void);
@@ -342,8 +383,6 @@ void zf_photo_fx_apply_lv_frame(const ZfLvFrameParams *p);
 void zf_photo_fx_lv_apply_tramp(const ZfLvFrameParams *p);
 void zf_photo_fx_apply_still_frame(const ZfStillFrameParams *p);
 void zf_photo_fx_still_apply_tramp(const ZfStillFrameParams *p);
-void zf_photo_fx_apply_still_lv3d(const ZfStillLv3dParams *p);
-void zf_photo_fx_still_lv3d_tramp(const ZfStillLv3dParams *p);
 void zf_photo_fx_invalidate_lv_pair(void);
 int  zf_photo_fx_read_rtc_local(ZfDateTimeLocal *out);
 
@@ -351,6 +390,7 @@ uint32_t zf_photo_fx_mist_get(void);
 void     zf_photo_fx_mist_set(uint32_t mode);
 uint32_t zf_photo_fx_grain_get(void);
 void     zf_photo_fx_grain_set(uint32_t mode);
+uint32_t zf_photo_fx_native_grain_active(void);
 uint32_t zf_photo_fx_leak_get(void);
 void     zf_photo_fx_leak_set(uint32_t mode);
 uint32_t zf_photo_fx_date_get(void);

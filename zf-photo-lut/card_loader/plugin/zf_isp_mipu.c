@@ -74,6 +74,22 @@ static inline uint32_t next_non_zero_gen31(uint32_t g)
     return (n != 0u) ? n : 1u;
 }
 
+static inline uint64_t zf_mipu_at_s1e1r(uint64_t va)
+{
+    uint64_t daif, par;
+    __asm__ volatile(
+        "mrs %0, daif\n\t"
+        "msr daifset, #3\n\t"
+        "at s1e1r, %2\n\t"
+        "isb\n\t"
+        "mrs %1, par_el1\n\t"
+        "msr daif, %0"
+        : "=&r"(daif), "=&r"(par)
+        : "r"(va)
+        : "memory");
+    return par;
+}
+
 static int zf_mipu_ptr_valid(uint64_t ptr, uint64_t len)
 {
     uint64_t par0, par1;
@@ -84,8 +100,8 @@ static int zf_mipu_ptr_valid(uint64_t ptr, uint64_t len)
         len > (0x0000001000000000ull - ptr)) {
         return 0;
     }
-    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par0) : "r"(ptr) : "memory");
-    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par1) : "r"(ptr + len - 1ull) : "memory");
+    par0 = zf_mipu_at_s1e1r(ptr);
+    par1 = zf_mipu_at_s1e1r(ptr + len - 1ull);
     if (((par0 | par1) & 1ull) != 0ull) {
         return 0;
     }
@@ -102,8 +118,8 @@ static int zf_mipu_mmio_valid(uint64_t ptr, uint64_t len)
     if (ptr == 0ull || (ptr & 3ull) != 0ull || len == 0ull) {
         return 0;
     }
-    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par0) : "r"(ptr) : "memory");
-    __asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par1) : "r"(ptr + len - 1ull) : "memory");
+    par0 = zf_mipu_at_s1e1r(ptr);
+    par1 = zf_mipu_at_s1e1r(ptr + len - 1ull);
     return (((par0 | par1) & 1ull) == 0ull);
 }
 
@@ -551,7 +567,12 @@ static inline int mipu_grade_active_now(volatile const ZfMipuRam *st, int is_sti
     }
     if (is_still &&
         (st->still_enable & (ZF_MIPU_STILL_EN_RGB65 | ZF_MIPU_STILL_EN_CPXS | ZF_MIPU_STILL_EN_M1)) == 0u) {
-        return 0;
+        /* V8.6.7 C15/C30 HSFC auto-takeover: software Still 3D LUT bypasses in HSFC, so seamlessly
+         * promote the already-loaded MIPU hardware grade at 0 ms overhead (auto-restores on normal shot). */
+        if ((st->still_enable & ZF_MIPU_STILL_EN_S0_ONLY) == 0u ||
+            *(const volatile uint32_t *)(uintptr_t)ZF_STILL_IMB_LAYOUT_SEL_VA != 1u) {
+            return 0;
+        }
     }
     return 1;
 }

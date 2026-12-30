@@ -94,7 +94,7 @@ int z8_ctl_read_begin(Z8LutControl *control, const Z8Cube **table, uint32_t *gen
     if (!control || !table || !generation) {
         return 0;
     }
-    for (attempt = 0; attempt < 256; attempt++) {
+    for (attempt = 0; attempt < 4096; attempt++) {
         uint32_t value = load_acquire(&control->rw_lock);
         if ((value & (Z8_CTL_WRITER | Z8_CTL_WAITER)) != 0 ||
             (value & Z8_CTL_READERS_MASK) >= Z8_CTL_READER_LIMIT) {

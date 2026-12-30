@@ -118,12 +118,15 @@ typedef struct {
 
 static uint64_t __attribute__((noinline)) osd_at_s1e1r(uint64_t va)
 {
-    uint64_t par;
+    uint64_t daif, par;
     __asm__ volatile(
-        "at s1e1r, %1\n\t"
+        "mrs %0, daif\n\t"
+        "msr daifset, #3\n\t"
+        "at s1e1r, %2\n\t"
         "isb\n\t"
-        "mrs %0, par_el1"
-        : "=r"(par)
+        "mrs %1, par_el1\n\t"
+        "msr daif, %0"
+        : "=&r"(daif), "=&r"(par)
         : "r"(va)
         : "memory");
     return par;

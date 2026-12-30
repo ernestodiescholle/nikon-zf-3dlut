@@ -122,11 +122,12 @@ _Static_assert(__builtin_offsetof(ZfDirEntry, size_lo) == 0x218u, "size_lo offse
 #define ZF_OSD_LAYER_TBL_VA    0x0000000a0305aa08ull /* 0x4034888c, stride 0x1938, L1 +0x0b0 */
 #define ZF_OSD_COMMIT_L1_VA    0x0000000a03050d18ull /* 0x4033d080 last committed L1 (+0=hw_fmt) */
 
-/* Single contiguous allocation for Z8Cube (217,196 B) + 4 MiB still cache + 16 KiB OKLab fit work */
+/* Single contiguous allocation for Z8Cube (217,196 B) + L2-resident 33^3 Still LUT (144,064 B) + 16 KiB OKLab fit work */
 #define ZFLUT_CACHE_OFFSET    0x00036000u /* 221,184 B (> sizeof(Z8Cube), 4 KiB aligned) */
-#define ZFLUT_FIT_WORK_OFFSET (ZFLUT_CACHE_OFFSET + Z8_CACHE_BYTES) /* 0x436000 */
-#define ZFLUT_ALLOC_BYTES     0x00440000u /* 4,456,448 B (4 KiB aligned) */
+#define ZFLUT_FIT_WORK_OFFSET 0x0005a000u /* 368,640 B (221,184 + 144,064 = 365,248 <= 368,640) */
+#define ZFLUT_ALLOC_BYTES     0x00060000u /* 393,216 B (384 KiB — frees 4.06 MiB per LUT!) */
 
+_Static_assert(ZFLUT_CACHE_OFFSET + sizeof(ZfStill33Lut) <= ZFLUT_FIT_WORK_OFFSET, "ZfStill33Lut overflow");
 _Static_assert(ZFLUT_FIT_WORK_OFFSET + ZF_MIPU_FIT_WORK_BYTES <= ZFLUT_ALLOC_BYTES, "ZFLUT_ALLOC_BYTES overflow");
 
 #define ZFLUT_BOUNCE_BYTES 1024u       /* Low-DRAM stack bounce for A:\ NoC group12 DMA */
@@ -150,12 +151,15 @@ static inline uint64_t read_cntfrq_el0(void)
 
 static uint64_t __attribute__((noinline)) at_s1e1r_raw(uint64_t va)
 {
-    uint64_t par;
+    uint64_t daif, par;
     __asm__ volatile(
-        "at s1e1r, %1\n\t"
+        "mrs %0, daif\n\t"
+        "msr daifset, #3\n\t"
+        "at s1e1r, %2\n\t"
         "isb\n\t"
-        "mrs %0, par_el1"
-        : "=r"(par)
+        "mrs %1, par_el1\n\t"
+        "msr daif, %0"
+        : "=&r"(daif), "=&r"(par)
         : "r"(va)
         : "memory");
     return par;
@@ -540,6 +544,12 @@ void zf_lut_ensure_defaults(void)
     }
 }
 
+static inline int lv_mode_needs_mipu_grade(uint32_t lv_mode)
+{
+    return (lv_mode == ZFLUT_MODE_DUAL_HW ||
+            lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) ? 1 : 0;
+}
+
 /* Extract the raw display name (skipping leading "<n>: ") from slot->utf16 and compute visual width units
  * (ASCII = 1 unit, CJK/wide > 0x7f = 2 units) so the Photo Shooting Menu badge never overlaps '>'. */
 static void update_summary_label(ZfPluginState *st)
@@ -558,17 +568,22 @@ static void update_summary_label(ZfPluginState *st)
     uint32_t p = 0u;
 
     if (st->lv_mode != ZFLUT_MODE_DUAL_HW) {
-        /* Mode 1 (HW-LV + True 3D LUT): "L3-3D"/"L3-503"
-         * Mode 2 (Still 3D LUT Only):   "L3-S3"/"L3-50S" */
+        /* Mode 1 (3D-LV + True 3D):    "L3-3D"/"L3-503"
+         * Mode 2 (Still 3D Only):      "L3-S3"/"L3-50S"
+         * Mode 3 (HW-LV + True 3D):    "L3-H3"/"L3-50H" */
         buf[p++] = 'L';
         p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)slot);
         buf[p++] = '-';
         if (pct < 100u) {
             p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)pct);
-            buf[p++] = (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL) ? '3' : 'S';
+            buf[p++] = (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL) ? '3'
+                     : ((st->lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) ? 'H' : 'S');
         } else if (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL) {
             buf[p++] = '3';
             buf[p++] = 'D';
+        } else if (st->lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) {
+            buf[p++] = 'H';
+            buf[p++] = '3';
         } else {
             buf[p++] = 'S';
             buf[p++] = '3';
@@ -884,8 +899,25 @@ static int zf_lut_dir_cb(const void *raw)
     if (ent->attr & (0x10u | 0x08u)) {
         return 0;
     }
-    /* Skip empty, dot, or macOS resource-fork entries (._*) */
-    if (ent->short_name[0] == '\0' || ent->short_name[0] == '.') {
+    /* P3-1 fix: inspect exFAT LFN entries with empty short_name before rejecting */
+    if (ent->short_name[0] == '\0' && ent->lfn[0] != 0u) {
+        uint32_t tmp_stem = 0u;
+        if (check_lut_ext_u16(ent->lfn, &tmp_stem) != 0) {
+            uint32_t li, all_ascii = 1u;
+            for (li = 0u; ent->lfn[li] != 0u; ++li) {
+                if (ent->lfn[li] < 0x20u || ent->lfn[li] >= 0x7fu) {
+                    all_ascii = 0u;
+                    break;
+                }
+            }
+            if (!all_ascii) {
+                st->exfat_nonascii_skipped = st->exfat_nonascii_skipped + 1u;
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    } else if (ent->short_name[0] == '\0' || ent->short_name[0] == '.') {
         return 0;
     }
     if (ent->lfn[0] == (uint16_t)'.' && ent->lfn[1] == (uint16_t)'_') {
@@ -1032,6 +1064,12 @@ static void lock_loader(ZfPluginState *st)
     while (__atomic_exchange_n(&sy->loader_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         __asm__ volatile("yield" ::: "memory");
     }
+}
+
+static int try_lock_loader(ZfPluginState *st)
+{
+    (void)st;
+    return (__atomic_exchange_n(&zf_sync()->loader_lock, 1u, __ATOMIC_ACQUIRE) == 0u) ? 1 : 0;
 }
 
 static void unlock_loader(ZfPluginState *st)
@@ -1461,7 +1499,95 @@ static void clear_lv3d_lut_locked(void)
     zf_photo_fx_invalidate_lv_pair();
 }
 
-/* Pure-integer 17^3 full-range [0..255] YUV->(dy+128, Cb', Cr') baker matching z52-fxcore.
+/* V8.6.1: Pure-integer 8.8 fractional RGB -> 16-bit tetrahedral -> direct BT.601 YCbCr baker.
+ * Eliminates double 8-bit RGB truncation at bake time with zero runtime memory/speed cost! */
+static uint32_t sample_cube_ycc_exact88(
+    const Z8Cube *cube, uint32_t y8, uint32_t cb8, uint32_t cr8, uint32_t strength_pct)
+{
+    int32_t b_c = (int32_t)cb8 - 128;
+    int32_t r_c = (int32_t)cr8 - 128;
+    int32_t base_q8 = (int32_t)y8 << 8;
+    int32_t ch_q8[3];
+    uint32_t n = cube->grid, n_m1 = n - 1u, s1 = n, s2 = n * n;
+    uint32_t lo[3], f[3], c, base;
+    uint32_t fa, fd, fe, sa, sd, se, w0, w1, w2, w3;
+    const uint16_t *v0, *v1, *v2, *v3;
+    int64_t ro16, go16, bo16, y_num, cb_num, cr_num;
+    int32_t gy, gcb, gcr;
+    const int64_t denom = 16842752ll; /* 65536 * 257 */
+    const int64_t half  = 8421376ll;
+
+    if (strength_pct == 0u || n < 2u || n > Z8_GRID_MAX) {
+        return y8 | (cb8 << 8) | (cr8 << 16);
+    }
+
+    ch_q8[0] = base_q8 + ((91881 * r_c + 128) >> 8);
+    ch_q8[1] = base_q8 + ((-22554 * b_c - 46802 * r_c + 128) >> 8);
+    ch_q8[2] = base_q8 + ((116130 * b_c + 128) >> 8);
+
+    for (c = 0u; c < 3u; ++c) {
+        int32_t cv = ch_q8[c];
+        int64_t off, span, top, pos;
+        if (cv < 0) cv = 0;
+        if (cv > 65280) cv = 65280;
+        off  = (int64_t)cv * 1000000ll - (int64_t)cube->low[c] * 65280ll;
+        span = ((int64_t)cube->high[c] - (int64_t)cube->low[c]) * 65280ll;
+        top  = (int64_t)n_m1 << 8;
+        if (span <= 0ll || off <= 0ll) {
+            pos = 0ll;
+        } else if (off >= span) {
+            pos = top;
+        } else {
+            pos = (off * top + (span >> 1)) / span;
+        }
+        lo[c] = (uint32_t)(pos >> 8);
+        f[c]  = (uint32_t)(pos & 255ll);
+        if (lo[c] >= n_m1) { lo[c] = n_m1 - 1u; f[c] = 256u; }
+    }
+
+    base = lo[0] + lo[1] * s1 + lo[2] * s2;
+    fa = f[0]; sa = 1u;
+    fd = f[1]; sd = s1;
+    fe = f[2]; se = s2;
+    if (fa < fd) { uint32_t tf = fa, ts = sa; fa = fd; sa = sd; fd = tf; sd = ts; }
+    if (fd < fe) { uint32_t tf = fd, ts = sd; fd = fe; sd = se; fe = tf; se = ts; }
+    if (fa < fd) { uint32_t tf = fa, ts = sa; fa = fd; sa = sd; fd = tf; sd = ts; }
+
+    w0 = 256u - fa;
+    w1 = fa - fd;
+    w2 = fd - fe;
+    w3 = fe;
+    v0 = cube->rgb[base];
+    v1 = v0 + sa * 3u;
+    v2 = v1 + sd * 3u;
+    v3 = v2 + se * 3u;
+
+    ro16 = (int64_t)((w0 * v0[0] + w1 * v1[0] + w2 * v2[0] + w3 * v3[0] + 128u) >> 8);
+    go16 = (int64_t)((w0 * v0[1] + w1 * v1[1] + w2 * v2[1] + w3 * v3[1] + 128u) >> 8);
+    bo16 = (int64_t)((w0 * v0[2] + w1 * v1[2] + w2 * v2[2] + w3 * v3[2] + 128u) >> 8);
+
+    y_num  =  19595ll * ro16 + 38470ll * go16 +  7471ll * bo16;
+    cb_num = -11059ll * ro16 - 21709ll * go16 + 32768ll * bo16;
+    cr_num =  32768ll * ro16 - 27439ll * go16 -  5329ll * bo16;
+
+    gy  = (int32_t)((y_num + half) / denom);
+    gcb = 128 + (int32_t)(((cb_num >= 0ll) ? (cb_num + half) : (cb_num - half)) / denom);
+    gcr = 128 + (int32_t)(((cr_num >= 0ll) ? (cr_num + half) : (cr_num - half)) / denom);
+
+    if (gy  < 0) gy  = 0; else if (gy  > 255) gy  = 255;
+    if (gcb < 0) gcb = 0; else if (gcb > 255) gcb = 255;
+    if (gcr < 0) gcr = 0; else if (gcr > 255) gcr = 255;
+
+    if (strength_pct < 100u) {
+        uint32_t inv = 100u - strength_pct;
+        gy  = (int32_t)((y8  * inv + (uint32_t)gy  * strength_pct + 50u) / 100u);
+        gcb = (int32_t)((cb8 * inv + (uint32_t)gcb * strength_pct + 50u) / 100u);
+        gcr = (int32_t)((cr8 * inv + (uint32_t)gcr * strength_pct + 50u) / 100u);
+    }
+    return (uint32_t)gy | ((uint32_t)gcb << 8) | ((uint32_t)gcr << 16);
+}
+
+/* Pure-integer 17^3 + 33^3 full-range [0..255] YUV->(dy+128, Cb', Cr') baker matching z52-fxcore.
  * Runs inside ping-pong wbwa-aliased slots (~3 ms, zero FP/SIMD). Baked in Mode 1 & Mode 2! */
 static void __attribute__((noinline)) bake_lv3d_lut_locked(
     ZfPluginState *st, const Z8Cube *cube, uint32_t strength_pct)
@@ -1480,7 +1606,8 @@ static void __attribute__((noinline)) bake_lv3d_lut_locked(
     next_idx = (__atomic_load_n(&sy->lv3d_active_idx, __ATOMIC_RELAXED) & 1u) ^ 1u;
     wait_t0 = t0;
     while (__atomic_load_n(&sy->lv3d_readers[next_idx], __ATOMIC_ACQUIRE) != 0u) {
-        if ((read_cntvct_el0() - wait_t0) > 2400000ull) { /* ~100 ms self-healing safety cap */
+        if ((read_cntvct_el0() - wait_t0) > 2400000ull &&
+            __atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) == 0u) {
             __atomic_store_n(&sy->lv3d_readers[next_idx], 0u, __ATOMIC_RELEASE);
             break;
         }
@@ -1496,7 +1623,7 @@ static void __attribute__((noinline)) bake_lv3d_lut_locked(
 
     /* 1. Full-resolution 256-entry neutral axis luma curve (y1d) */
     for (y = 0u; y < 256u; ++y) {
-        uint32_t g = z8_cube_sample_strength(cube, y, 128u, 128u, strength_pct);
+        uint32_t g = sample_cube_ycc_exact88(cube, y, 128u, 128u, strength_pct);
         dst->y1d[y] = (uint8_t)(g & 0xffu);
     }
 
@@ -1508,7 +1635,7 @@ static void __attribute__((noinline)) bake_lv3d_lut_locked(
             uint32_t cb8 = (ui * 255u + 8u) >> 4;
             for (vi = 0u; vi < ZF_LV3D_GRID; ++vi) {
                 uint32_t cr8 = (vi * 255u + 8u) >> 4;
-                uint32_t g = z8_cube_sample_strength(cube, y8, cb8, cr8, strength_pct);
+                uint32_t g = sample_cube_ycc_exact88(cube, y8, cb8, cr8, strength_pct);
                 int32_t dy = (int32_t)(g & 0xffu) - y_base;
                 if (dy < -127) dy = -127;
                 if (dy > 127)  dy = 127;
@@ -1528,6 +1655,36 @@ static void __attribute__((noinline)) bake_lv3d_lut_locked(
     dst->gen     = next_gen;
     dst->lut_cfg = (cur_ctl_gen << 8) ^ (strength_pct & 0xffu);
     dcache_civac_range(dst, sizeof(ZfLv3dLut));
+
+    /* V8.6.0/V8.6.1: Bake L2-resident True 33^3 direct YCbCr Still LUT (144 KB) into ALLOC_LUT! */
+    {
+        ZfStill33Lut *s33 = (ZfStill33Lut *)(void *)((uint8_t *)cube + ZFLUT_CACHE_OFFSET);
+        uint32_t s_idx = 0u;
+        for (y = 0u; y < 256u; ++y) s33->y1d[y] = dst->y1d[y];
+        for (yi = 0u; yi < ZF_STILL33_GRID; ++yi) {
+            uint32_t y8 = (yi * 255u + 16u) >> 5;
+            int32_t y_base = (int32_t)s33->y1d[y8];
+            for (ui = 0u; ui < ZF_STILL33_GRID; ++ui) {
+                uint32_t cb8 = (ui * 255u + 16u) >> 5;
+                for (vi = 0u; vi < ZF_STILL33_GRID; ++vi) {
+                    uint32_t cr8 = (vi * 255u + 16u) >> 5;
+                    uint32_t g = sample_cube_ycc_exact88(cube, y8, cb8, cr8, strength_pct);
+                    int32_t dy = (int32_t)(g & 0xffu) - y_base;
+                    if (dy < -127) dy = -127;
+                    if (dy > 127)  dy = 127;
+                    s33->table[s_idx][0] = (uint8_t)(dy + 128);
+                    s33->table[s_idx][1] = (uint8_t)((g >> 8) & 0xffu);
+                    s33->table[s_idx][2] = (uint8_t)((g >> 16) & 0xffu);
+                    s33->table[s_idx][3] = 0u;
+                    s_idx++;
+                }
+            }
+        }
+        s33->lut_cfg = (cur_ctl_gen << 8) ^ (strength_pct & 0xffu);
+        s33->magic   = ZF_STILL33_MAGIC;
+        dcache_civac_range(s33, sizeof(ZfStill33Lut));
+    }
+
     __asm__ volatile("dmb ishst" ::: "memory");
     __atomic_store_n(&sy->lv3d_active_idx, next_idx, __ATOMIC_RELEASE);
     __atomic_store_n(&sy->lv3d_gen, next_gen, __ATOMIC_RELEASE);
@@ -1542,6 +1699,8 @@ static void __attribute__((noinline)) bake_lv3d_lut_locked(
 
 static void sync_mipu_from_state(ZfPluginState *st)
 {
+    const ZfMipuGrade *cached_g = ((g_mipu_grade.flags & ZF_MIPU_GRADE_VALID) != 0u)
+        ? &g_mipu_grade : (const ZfMipuGrade *)0;
     if (st->active_slot == 0u || st->strength_pct == 0u) {
         clear_lv3d_lut_locked();
         zf_isp_mipu_clear();
@@ -1550,19 +1709,26 @@ static void sync_mipu_from_state(ZfPluginState *st)
     if (st->lv_mode == ZFLUT_MODE_DUAL_HW) {
         clear_lv3d_lut_locked();
         zf_isp_mipu_set_grade(&g_mipu_grade, k_zf_neutral_recipe, ZF_MIPU_LV_EN_GRADE, ZF_MIPU_STILL_EN_ALL, 7u);
+    } else if (st->lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) {
+        /* Mode 3: MIPU_LV 0ms HW grading + Stage-0 Neutral Still for True 3D LUT Still
+         * (keeps lv3d_ready=1 for Still 17^3 burst/subres; C15/C30 HSFC auto-promotes HW Still!) */
+        __atomic_store_n(&zf_sync()->lv3d_active, 0u, __ATOMIC_RELEASE);
+        zf_photo_fx_invalidate_lv_pair();
+        zf_isp_mipu_set_grade(&g_mipu_grade, k_zf_neutral_recipe,
+                              ZF_MIPU_LV_EN_GRADE, ZF_MIPU_STILL_EN_S0_ONLY, 7u);
     } else if (st->lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL) {
         /* Mode 1: MIPU_LV Stage-0 Neutral only + 17^3 4x2 NEON 3D-LV + True 3D LUT Still JPEG */
         if (__atomic_load_n(&zf_sync()->lv3d_ready, __ATOMIC_ACQUIRE) != 0u) {
             __atomic_store_n(&zf_sync()->lv3d_active, 1u, __ATOMIC_RELEASE);
         }
-        zf_isp_mipu_set_grade((const ZfMipuGrade *)0, k_zf_neutral_recipe,
-                              ZF_MIPU_LV_EN_S0_ONLY, ZF_MIPU_STILL_EN_S0_ONLY, 0u);
+        zf_isp_mipu_set_grade(cached_g, k_zf_neutral_recipe,
+                              ZF_MIPU_LV_EN_S0_ONLY, ZF_MIPU_STILL_EN_S0_ONLY, cached_g ? 7u : 0u);
     } else {
-        /* Mode 2: Still Stage-0 Neutral only (LV off, but keeps lv3d_ready=1 for Still sub/burst!) */
+        /* Mode 2: Still Stage-0 Neutral only (LV off, keeps lv3d_ready=1 for Still sub/burst!) */
         __atomic_store_n(&zf_sync()->lv3d_active, 0u, __ATOMIC_RELEASE);
         zf_photo_fx_invalidate_lv_pair();
-        zf_isp_mipu_set_grade((const ZfMipuGrade *)0, k_zf_neutral_recipe,
-                              ZF_MIPU_LV_EN_OFF, ZF_MIPU_STILL_EN_S0_ONLY, 0u);
+        zf_isp_mipu_set_grade(cached_g, k_zf_neutral_recipe,
+                              ZF_MIPU_LV_EN_OFF, ZF_MIPU_STILL_EN_S0_ONLY, cached_g ? 7u : 0u);
     }
 }
 
@@ -1928,7 +2094,7 @@ static int32_t __attribute__((noinline)) select_slot_locked(ZfPluginState *st, u
     fd = -1;
 
     cache = (uint32_t *)(new_buf + ZFLUT_CACHE_OFFSET);
-    zero_u32(cache, Z8_CACHE_WORDS);
+    /* V8.6.0: 4 MiB hash cache replaced by L2-resident True 33^3 LUT (baked below) */
     {
         uint32_t cached_grid = 0u;
         const ZfMipuGrade *hit = (st->strength_pct > 0u)
@@ -1938,7 +2104,7 @@ static int32_t __attribute__((noinline)) select_slot_locked(ZfPluginState *st, u
             g_mipu_grade = *hit;
             st->mipu_fit_last_cycles = 0ull;
             st->mipu_cache_hits = st->mipu_cache_hits + 1u;
-        } else if (st->lv_mode == ZFLUT_MODE_DUAL_HW) {
+        } else if (lv_mode_needs_mipu_grade(st->lv_mode)) {
             if (st->strength_pct > 0u) {
                 st->mipu_cache_misses = st->mipu_cache_misses + 1u;
             }
@@ -2272,7 +2438,7 @@ static int __attribute__((noinline)) read_and_parse_cfg_locked(ZfPluginState *st
             if (want_sc >= ZFLUT_SHORTCUT_COUNT) want_sc = ZFLUT_SHORTCUT_FN_DIAL;
         } else if (str_eq_prefix(line, "LV_MODE=")) {
             want_lv = parse_u32_ascii(line + 8, 0u);
-            if (want_lv > 2u) want_lv = 0u;
+            if (want_lv > 3u) want_lv = 0u;
         } else if (str_eq_prefix(line, "READONLY=")) {
             want_ro = parse_u32_ascii(line + 9, 0u) ? 1u : 0u;
         } else if (str_eq_prefix(line, "MIST=")) {
@@ -2285,8 +2451,8 @@ static int __attribute__((noinline)) read_and_parse_cfg_locked(ZfPluginState *st
             want_leak = parse_u32_ascii(line + 5, 0u);
             if (want_leak > ZF_PHOTO_FX_LEAK_MAX) want_leak = 0u;
         } else if (str_eq_prefix(line, "DATE=")) {
-            want_date = parse_u32_ascii(line + 5, 0u);
-            if (want_date > ZF_PHOTO_FX_DATE_MAX) want_date = 0u;
+            (void)parse_u32_ascii(line + 5, 0u);
+            want_date = 0u; /* V8.6.8: Date Stamp removed (delegated to zf-mods 48-date-stamp) */
         } else if (str_eq_prefix(line, "PCID_SAVE=")) {
             const char *q = line + 10;
             uint32_t vals[2] = { 0u, ZF_PC_ID_STANDARD };
@@ -2313,10 +2479,24 @@ static int __attribute__((noinline)) read_and_parse_cfg_locked(ZfPluginState *st
     st->shortcut_mode = want_sc;
     st->lv_mode = want_lv;
     __atomic_store_n(&st->cfg_readonly, want_ro, __ATOMIC_RELEASE);
+    /* V8.6.6 Option B boot sanitizer: Mode 0 (DUAL_HW) allows all FX;
+     * Mode 1/2 (True 3D LUT) interlocks ONLY Mist <-> Grain (priority: Mist > Grain; Leak free). */
+    if (want_lv != ZFLUT_MODE_DUAL_HW && want_mist != 0u && want_grain != 0u) {
+        want_grain = 0u;
+    }
+    /* V8.6.9: Nikon Native Film Grain > Plugin Film Grain (all modes) */
+    if (want_grain != 0u && zf_photo_fx_native_grain_active() != 0u) {
+        want_grain = 0u;
+    }
+    /* V8.7.1: LV Light Leak preview is DUAL_HW-only; downgrade 5..8 -> 1..4 in True 3D modes. */
+    if (want_lv != ZFLUT_MODE_DUAL_HW && ZF_PHOTO_FX_LEAK_IS_LV(want_leak)) {
+        want_leak = ZF_PHOTO_FX_LEAK_BASE_TIER(want_leak);
+    }
     zf_photo_fx_mist_set(want_mist);
     zf_photo_fx_grain_set(want_grain);
     zf_photo_fx_leak_set(want_leak);
     zf_photo_fx_date_set(want_date);
+    zf_lut_sync_leak_picker_rows();
     if (saw_pc_save) {
         st->pc_override_active = want_pc_ov;
         st->saved_pc_id        = want_pc_id;
@@ -3418,6 +3598,22 @@ int32_t zf_lut_export_diag_log(void)
                 p = append_u64_dec(buf, p, sizeof(buf),
                                    (uint64_t)((st->still_sc0_ptr != (uint8_t *)0) +
                                               (st->still_sc1_ptr != (uint8_t *)0)));
+                p = str_append(buf, p, sizeof(buf), "\nJ_ENG=");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->jpeg0_full_hits);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->jpeg0_full_max_us);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->jpeg1_full_hits);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->jpeg1_full_max_us);
+                p = str_append(buf, p, sizeof(buf), "\nV860=");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->s33_still_hits);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->fused_still_hits);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_hex(buf, p, sizeof(buf), (uint64_t)st->dczid_el0);
+                p = str_append(buf, p, sizeof(buf), "/");
+                p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)(ZFLUT_ALLOC_BYTES / 1024u));
             }
             p = str_append(buf, p, sizeof(buf), "\n");
         }
@@ -3508,7 +3704,7 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
         st->mipu_fit_last_cycles = 0ull;
         sync_mipu_from_state(st);
         z8_ctl_reconfigure_end(&zf_sync()->ctl);
-    } else if (st->lv_mode != ZFLUT_MODE_DUAL_HW &&
+    } else if (!lv_mode_needs_mipu_grade(st->lv_mode) &&
                st->owned_buf_ptr && st->cube_buf_slot == st->active_slot) {
         /* Mode 1/2: zero 370 ms OKLab fit; Mode 1 bakes 17^3 LV3D table in ~3 ms! */
         uint32_t hit_grid = 0u;
@@ -3533,7 +3729,8 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
     } else {
         uint32_t hit_grid = 0u;
         const ZfMipuGrade *hit = mipu_cache_lookup_locked(st, st->active_slot, pct, &hit_grid);
-        if (hit) {
+        if (hit && (st->lv_mode == ZFLUT_MODE_DUAL_HW ||
+                    (st->owned_buf_ptr && st->cube_buf_slot == st->active_slot))) {
             z8_ctl_reconfigure_begin(&zf_sync()->ctl);
             __atomic_store_n(&st->strength_pct, pct, __ATOMIC_RELEASE);
             cache = __atomic_load_n(&st->cache, __ATOMIC_ACQUIRE);
@@ -3545,6 +3742,9 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
             st->mipu_cache_hits = st->mipu_cache_hits + 1u;
             sync_mipu_from_state(st);
             z8_ctl_reconfigure_end(&zf_sync()->ctl);
+            if (st->lv_mode != ZFLUT_MODE_DUAL_HW) {
+                bake_lv3d_lut_locked(st, (const Z8Cube *)st->owned_buf_ptr, pct);
+            }
         } else if (st->owned_buf_ptr && st->cube_buf_slot == st->active_slot) {
             /* Fit 370 ms OKLab grade OUTSIDE z8_ctl_reconfigure lock so still readers never drop! */
             st->mipu_cache_misses = st->mipu_cache_misses + 1u;
@@ -3558,6 +3758,9 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
             }
             sync_mipu_from_state(st);
             z8_ctl_reconfigure_end(&zf_sync()->ctl);
+            if (st->lv_mode != ZFLUT_MODE_DUAL_HW) {
+                bake_lv3d_lut_locked(st, (const Z8Cube *)st->owned_buf_ptr, pct);
+            }
         } else {
             /* Fast Mode-0 cache hit skipped loading Z8Cube; reload OUTSIDE reconfigure_begin/end! */
             uint32_t old_pct = st->strength_pct;
@@ -3613,8 +3816,9 @@ void zf_lut_toggle_lv_mode(void)
     zf_lut_ensure_defaults();
     lock_loader(st);
     cur = st->lv_mode;
-    /* Cycle: 0 HW MIPU -> 1 17^3 4x2 NEON 3D-LV + True 3D Still -> 2 Still 3D LUT Only -> 0 HW MIPU */
-    if (cur == ZFLUT_MODE_DUAL_HW) next = ZFLUT_MODE_HW_LV_3DLUT_STILL;
+    /* Cycle: 0 Dual-HW -> 3 HW-LV + True 3D Still -> 1 3D-LV + True 3D Still -> 2 Still 3D Only -> 0 */
+    if (cur == ZFLUT_MODE_DUAL_HW) next = ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL;
+    else if (cur == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) next = ZFLUT_MODE_HW_LV_3DLUT_STILL;
     else if (cur == ZFLUT_MODE_HW_LV_3DLUT_STILL) next = ZFLUT_MODE_STILL_3DLUT_ONLY;
     else next = ZFLUT_MODE_DUAL_HW;
     st->lv_mode = next;
@@ -3627,6 +3831,19 @@ void zf_lut_toggle_lv_mode(void)
                     sync_mipu_from_state(st);
                 }
             } else {
+                if (next == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) {
+                    uint32_t hit_grid = 0u;
+                    const ZfMipuGrade *hit = mipu_cache_lookup_locked(st, st->active_slot, st->strength_pct, &hit_grid);
+                    if (hit) {
+                        g_mipu_grade = *hit;
+                        st->mipu_fit_last_cycles = 0ull;
+                        st->mipu_cache_hits = st->mipu_cache_hits + 1u;
+                    } else {
+                        st->mipu_cache_misses = st->mipu_cache_misses + 1u;
+                        fit_mipu_grade_locked(st, (const Z8Cube *)st->owned_buf_ptr, st->owned_buf_ptr, st->strength_pct);
+                        mipu_cache_store_locked(st, st->active_slot, st->strength_pct, st->loaded_grid, &g_mipu_grade);
+                    }
+                }
                 bake_lv3d_lut_locked(st, (const Z8Cube *)st->owned_buf_ptr, st->strength_pct);
                 sync_mipu_from_state(st);
             }
@@ -3653,6 +3870,23 @@ void zf_lut_toggle_lv_mode(void)
         clear_lv3d_lut_locked();
         sync_mipu_from_state(st);
     }
+    /* V8.6.6 Option B + V8.7.1: switching into Mode 1/2/3 (True 3D LUT) enforces
+     * Mist <-> Grain interlock (Mist > Grain) and auto-downgrades LV Light Leak (5..8 -> 1..4)
+     * so Still background Light Leak stays active while LV preview is DUAL_HW-only. */
+    if (st->lv_mode != ZFLUT_MODE_DUAL_HW) {
+        if (zf_photo_fx_mist_get() != 0u && zf_photo_fx_grain_get() != 0u) {
+            zf_photo_fx_grain_set(0u);
+            __atomic_store_n(&st->cfg_dirty, 1u, __ATOMIC_RELEASE);
+        }
+        {
+            uint32_t raw_lk = zf_photo_fx_state()->leak_mode;
+            if (ZF_PHOTO_FX_LEAK_IS_LV(raw_lk)) {
+                zf_photo_fx_leak_set(ZF_PHOTO_FX_LEAK_BASE_TIER(raw_lk));
+                __atomic_store_n(&st->cfg_dirty, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    zf_lut_sync_leak_picker_rows();
     zf_photo_fx_invalidate_lv_pair();
     update_summary_label(st);
     trigger_osd_toast(st, 90u);
@@ -3678,7 +3912,14 @@ static void apply_pending_controls(ZfPluginState *st)
     if (sd == 0 && td == 0) {
         return;
     }
-    lock_loader(st);
+    /* P1-1/P1-2/P2-1 fix: defer LUT/strength switches while Still JPEG is in flight
+     * and use non-blocking trylock so LV task NEVER spin-deadlocks against UI/JPEG! */
+    if (__atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    if (!try_lock_loader(st)) {
+        return;
+    }
     sd = __atomic_exchange_n(&sy->pending_slot_delta, 0, __ATOMIC_ACQ_REL);
     td = __atomic_exchange_n(&sy->pending_strength_delta, 0, __ATOMIC_ACQ_REL);
 
@@ -3732,6 +3973,9 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
 
     cur0      = *(const uint32_t *)(dst + 0x00u);
     cur1      = *(const uint32_t *)(dst + 0x04u);
+    if (cur0 == 0xffffffffu || cur1 == 0xffffffffu) {
+        return filtered_52b; /* Doubt #8 fix: ignore invalid MCU sentinel reports */
+    }
     main_dial = *(const int32_t  *)(dst + 0x10u);
     sub_dial  = *(const int32_t  *)(dst + 0x14u);
 
@@ -3870,8 +4114,8 @@ void zf_lut_on_151_start(const void *engine)
 
 /* Self-healing real-time burst pressure & 3000ms/1000ms HW JPEG semaphore watchdog (24 MHz cntvct_el0):
  *   0 = Calm single shot: full 33^3 scalar 3D LUT + full Mist/Leak/2D-Grain (~1.1..1.4s << 3000ms)
- *   1 = Rapid 2nd shot / sub-image: L1-resident 17^3 NEON 3D LUT + Mist/Leak + fast L1D Grain (~480ms)
- *   2 = Sustained rapid mashing (>=3 shots in 2s or >=3 queued or hard elapsed deadline): 17^3 LUT + shed FX */
+ *   1 = Rapid shot / sub-image: L1-resident 17^3 NEON 3D LUT (8x2) + all FX (Mist/HDF + Leak + fast L1D Grain)
+ *   2 = Sustained backlog (>=3 queued or hard elapsed deadline): 17^3 LUT + shed FX */
 uint32_t zf_still_burst_tier(uint32_t w, uint32_t is_fx_stage)
 {
     const ZfPluginState *st = zf_lut_state();
@@ -3903,7 +4147,7 @@ uint32_t zf_still_burst_tier(uint32_t w, uint32_t is_fx_stage)
         elapsed = now - job_t0;
     }
 
-    if (recent_2s >= 3u || queued >= 3u) {
+    if (queued >= 3u) {
         return 2u;
     }
     if (is_fx_stage) {
@@ -3928,8 +4172,8 @@ uint32_t zf_still_burst_tier(uint32_t w, uint32_t is_fx_stage)
 
 /* Mid-shot inter-stage preemption check called right before Stage 3 (Grain) on 24MP Still:
  *   0 = calm single shot -> run full 2D isotropic grain
- *   1 = 2nd shot arrived mid-flight -> switch to fast L1D tile grain (~90 ms)
- *   2 = >=3 shots or hard elapsed deadline -> skip grain immediately & flush cache */
+ *   1 = rapid shot / mild elapsed -> switch to fast L1D tile grain (~90 ms)
+ *   2 = >=3 queued or hard elapsed deadline -> skip grain immediately & flush cache */
 uint32_t zf_still_grain_preempt_mode(uint32_t w)
 {
     const ZfPluginState *st = zf_lut_state();
@@ -3937,8 +4181,22 @@ uint32_t zf_still_grain_preempt_mode(uint32_t w)
     uint64_t now, newest = 0ull, job_t0, elapsed = 0ull;
     uint32_t recent_2s = 0u, seq, done, queued = 0u, i;
 
-    if (w < 2000u) return 0u;
     now = read_cntvct_el0();
+    if (w < 2000u) {
+        job_t0 = __atomic_load_n(&sy->still_job_t0[1], __ATOMIC_ACQUIRE);
+        if (job_t0 != 0ull && now >= job_t0 && (now - job_t0) <= 120000000ull) {
+            elapsed = now - job_t0;
+        }
+        if (elapsed > 10800000ull) { /* 450ms: protect 1000ms jpeg_sem[1]! */
+            (void)__atomic_fetch_add(&sy->burst_fx_shed_hits, 1u, __ATOMIC_RELAXED);
+            return 2u;
+        }
+        if (elapsed > 7200000ull) { /* 300ms */
+            (void)__atomic_fetch_add(&sy->burst_fast_grain_hits, 1u, __ATOMIC_RELAXED);
+            return 1u;
+        }
+        return 0u;
+    }
     for (i = 0u; i < 4u; ++i) {
         uint64_t ts = __atomic_load_n(&st->still_151_ticks[i], __ATOMIC_ACQUIRE);
         if (ts != 0ull && now >= ts) {
@@ -3955,12 +4213,12 @@ uint32_t zf_still_grain_preempt_mode(uint32_t w)
     if (job_t0 != 0ull && now >= job_t0 && (now - job_t0) <= 120000000ull) {
         elapsed = now - job_t0;
     }
-    if (recent_2s >= 3u || queued >= 3u || elapsed > 31200000ull ||
-        (queued >= 2u && elapsed > 21600000ull)) { /* 1300ms / 900ms */
+    if (queued >= 3u || elapsed > 36000000ull ||
+        (queued >= 2u && elapsed > 21600000ull)) { /* 1500ms / 900ms */
         (void)__atomic_fetch_add(&sy->burst_fx_shed_hits, 1u, __ATOMIC_RELAXED);
         return 2u;
     }
-    if (recent_2s >= 2u || queued >= 2u || elapsed > 24000000ull) { /* 1000ms */
+    if (recent_2s >= 2u || queued >= 2u || elapsed > 26400000ull) { /* 1100ms */
         (void)__atomic_fetch_add(&sy->burst_fast_grain_hits, 1u, __ATOMIC_RELAXED);
         return 1u;
     }
@@ -3979,18 +4237,41 @@ static int is_valid_dram_plane(uint64_t addr, uint64_t bytes)
     return ((at_s1e1r_raw(addr) | at_s1e1r_raw(addr + bytes - 1u)) & 1ull) == 0ull;
 }
 
+/* Disassembly-verified 0x40c9ca94 stack-frame probe (local_desc == sp + 0xb8 at 0x40c9cd5c):
+ *   sp + 0x18 (local_desc - 0xa0): engine_id (0 = JPEG0 3000ms sem, 1 = JPEG1 1000ms sem)
+ *   sp + 0x28 (local_desc - 0x90): caller req struct ptr, req[+160] = sem timeout_ms (3000 vs 1000). */
+static int detect_jpeg_fast_sem(const void *local_desc, uint64_t inner, uint32_t w)
+{
+    uintptr_t ld = (uintptr_t)local_desc;
+    if (w < 2000u) return 1;
+    if (ld >= (ZF_SYSRAM_LO + 0xb8u) && ld < ZF_SYSRAM_HI && (ld & 7u) == 0u &&
+        ((at_s1e1r_raw(ld - 0xa0u) | at_s1e1r_raw(ld - 0x90u)) & 1ull) == 0ull) {
+        uint32_t eng = *(const uint32_t *)(ld - 0xa0u);
+        uint64_t req = *(const uint64_t *)(ld - 0x90u);
+        if (eng <= 1u && req + 8ull == inner &&
+            req >= ZF_SYSRAM_LO && req + 168ull < ZF_SYSRAM_HI && (req & 7ull) == 0ull &&
+            (at_s1e1r_raw(req + 160ull) & 1ull) == 0ull) {
+            uint32_t tmo = *(const uint32_t *)(uintptr_t)(req + 160ull);
+            if (eng == 1u || (tmo > 0u && tmo <= 1500u)) return 1;
+            if (eng == 0u && tmo >= 2000u) return 0;
+        }
+    }
+    return 1; /* conservative 1000ms protection if layout unknown */
+}
+
 /* Partitioned 16-slot lock-free post-grade content-fingerprint Still dedup:
  *   - [0..7] Full-Res (w >= 2000), [8..15] Sub-Res (w < 2000) so JPEG1 sub-image bursts
  *     NEVER evict JPEG0's 24MP Fine* bitrate-retry entry!
  *   - Independently checks BOTH lut_dedup_post_fp AND fx_dedup_post_fp across the partition. */
 static int dedup_try_claim(ZfPluginState *st, uint32_t epoch, uint64_t y_pa, uint64_t uv_pa,
                            uint32_t w, uint32_t h, uint32_t lut_cfg, uint32_t live_fp,
-                           uint32_t *out_slot)
+                           int is_fast_sem, uint32_t *out_slot)
 {
     ZfPluginSync *sy = zf_sync();
     uint32_t wh = (w << 16) | (h & 0xffffu);
     uint32_t part = (w >= 2000u) ? 0u : 1u;
     uint32_t base = part * ZFLUT_DEDUP_PART_SLOTS;
+    uint64_t w_cap = (is_fast_sem || w < 2000u) ? 12480000ull : 14400000ull; /* 520ms JPEG1 / 600ms JPEG0 (prevents DMA-vs-dc-zva race!) */
     unsigned i;
     uint32_t idx;
 
@@ -4003,7 +4284,6 @@ static int dedup_try_claim(ZfPluginState *st, uint32_t epoch, uint64_t y_pa, uin
             uint32_t l_ep   = __atomic_load_n(&st->dedup_v845[i].epoch,      __ATOMIC_ACQUIRE);
             if (l_post == 0xffffffffu) {
                 uint64_t w_t0 = read_cntvct_el0();
-                uint64_t w_cap = (w >= 2000u) ? 9600000ull : 3600000ull; /* 400ms / 150ms */
                 (void)__atomic_fetch_add(&sy->dedup_wait_hits, 1u, __ATOMIC_RELAXED);
                 while (__atomic_load_n(&sy->lut_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
                        (read_cntvct_el0() - w_t0) < w_cap) {
@@ -4025,7 +4305,6 @@ static int dedup_try_claim(ZfPluginState *st, uint32_t epoch, uint64_t y_pa, uin
             uint32_t f_post = __atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE);
             if (f_post == 0xffffffffu) {
                 uint64_t w_t0 = read_cntvct_el0();
-                uint64_t w_cap = (w >= 2000u) ? 9600000ull : 3600000ull; /* 400ms / 150ms */
                 (void)__atomic_fetch_add(&sy->dedup_wait_hits, 1u, __ATOMIC_RELAXED);
                 while (__atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
                        (read_cntvct_el0() - w_t0) < w_cap) {
@@ -4069,14 +4348,12 @@ void zf_lut_on_jpeg_encode(const void *local_desc)
 {
     ZfPluginState *st = zf_lut_state();
     const Z8Cube *cube = (const Z8Cube *)0;
-    uint32_t *cache;
     uint32_t gen = 0u;
     uint64_t inner = 0u, y_addr = 0u, uv_addr = 0u, plane_bytes;
     const uint8_t *desc;
     uint32_t fmt = 0u, lay = 0u, y_stride = 0u, uv_stride = 0u, w = 0u, h = 0u, epoch, strength, row;
     uint32_t desc_state = 0u;
     uint8_t *y_ptr, *uv_ptr;
-    uint64_t misses = 0u;
     uint64_t t0, dt;
 
     zf_lut_ensure_defaults();
@@ -4132,8 +4409,6 @@ void zf_lut_on_jpeg_encode(const void *local_desc)
         goto out;
     }
 
-    cache = (uint32_t *)((uintptr_t)cube + ZFLUT_CACHE_OFFSET);
-
     if (desc_state == 0u) { st->last_invalid_rc = 1u; st->hits_invalid = st->hits_invalid + 1u; goto out; }
     if (desc_state == 1u) { st->last_invalid_rc = 2u; st->hits_invalid = st->hits_invalid + 1u; goto out; }
 
@@ -4163,136 +4438,59 @@ void zf_lut_on_jpeg_encode(const void *local_desc)
             goto out;
         }
 
+        int is_fast_sem = detect_jpeg_fast_sem(local_desc, inner, w);
         epoch = __atomic_load_n(&zf_sync()->capture_epoch, __ATOMIC_ACQUIRE);
         if (epoch == 0u) epoch = 1u;
         lut_cfg = (gen << 8) ^ (strength & 0xffu);
         live_fp = zf_still_sample_fp(cy_va, cuv_va, w, h, y_stride, uv_stride, 0, 1);
-        if (!dedup_try_claim(st, epoch, y_pa, uv_pa, w, h, lut_cfg, live_fp, &dedup_slot)) {
+        if (!dedup_try_claim(st, epoch, y_pa, uv_pa, w, h, lut_cfg, live_fp, is_fast_sem, &dedup_slot)) {
             goto out;
         }
 
         st->jpeg_alias_par = at_s1e1r_raw(cy_va);
         t0 = read_cntvct_el0();
+        __atomic_store_n(&st->lut_job_t0_v851[dedup_slot], t0, __ATOMIC_RELEASE);
         {
             ZfPluginSync *sy = zf_sync();
             uint32_t part = (w >= 2000u) ? 0u : 1u;
-            uint32_t in_fl_before = __atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE);
+            uint32_t part_fl_before = __atomic_load_n(&sy->still_part_in_flight[part], __ATOMIC_ACQUIRE);
             uint64_t prev_t0 = __atomic_load_n(&sy->still_job_t0[part], __ATOMIC_ACQUIRE);
-            if (in_fl_before == 0u || prev_t0 == 0ull || t0 < prev_t0 || (t0 - prev_t0) > 60000000ull) {
+            const ZfStill33Lut *s33 = (const ZfStill33Lut *)(const void *)((uintptr_t)cube + ZFLUT_CACHE_OFFSET);
+            int did_work = 0;
+
+            if (part_fl_before == 0u || prev_t0 == 0ull || t0 < prev_t0 || (t0 - prev_t0) > 60000000ull) {
                 __atomic_store_n(&sy->still_job_t0[part], t0, __ATOMIC_RELEASE);
+            }
+            if (s33->magic != ZF_STILL33_MAGIC || s33->lut_cfg != lut_cfg) {
+                s33 = (const ZfStill33Lut *)0;
             }
             y_ptr = (uint8_t *)(uintptr_t)cy_va;
             uv_ptr = (uint8_t *)(uintptr_t)cuv_va;
             (void)__atomic_fetch_add(&sy->still_in_flight, 1u, __ATOMIC_ACQ_REL);
+            (void)__atomic_fetch_add(&sy->still_part_in_flight[part], 1u, __ATOMIC_ACQ_REL);
 
-            {
-                int used_fast_lv3d = 0;
-                int got_cache_lock = 0;
-                int want_fast_lv3d = 0;
-                uint32_t b_tier = zf_still_burst_tier(w, 0u);
-                uint32_t fast_8x2 = (b_tier >= 2u) ? 1u : 0u;
-                if (b_tier == 0u) {
-                    int is_second_24mp_same_shot = 0;
-                    if (w >= 2000u &&
-                        __atomic_load_n(&sy->still_lut_done_ep, __ATOMIC_ACQUIRE) == epoch &&
-                        __atomic_load_n(&sy->still_lut_done, __ATOMIC_ACQUIRE) >=
-                        __atomic_load_n(&sy->still_151_seq,  __ATOMIC_ACQUIRE)) {
-                        is_second_24mp_same_shot = 1;
-                    }
-                    if (is_second_24mp_same_shot) {
-                        want_fast_lv3d = 1;
-                    } else if (__atomic_exchange_n(&sy->lut_cache_lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
-                        got_cache_lock = 1;
-                    } else {
-                        want_fast_lv3d = 1;
-                        (void)__atomic_fetch_add(&sy->burst_cache_fallback_hits, 1u, __ATOMIC_RELAXED);
-                    }
-                } else {
-                    want_fast_lv3d = 1;
+            if (w <= 320u && h <= 240u) {
+                for (row = 0u; row < h; ++row) {
+                    dcache_inv_nodsb_range(y_ptr + (size_t)row * y_stride, (size_t)w);
+                    dcache_inv_nodsb_range(uv_ptr + (size_t)row * uv_stride, (size_t)w);
                 }
-                if (want_fast_lv3d) {
-                    if (w <= 320u && h <= 240u) {
-                        for (row = 0u; row < h; ++row) {
-                            dcache_inv_nodsb_range(y_ptr + (size_t)row * y_stride, (size_t)w);
-                            dcache_inv_nodsb_range(uv_ptr + (size_t)row * uv_stride, (size_t)w);
-                        }
-                        __asm__ volatile("dsb sy" ::: "memory");
-                        while (r_start < r_end &&
-                               is_black_letterbox_row(y_ptr + (size_t)r_start * y_stride,
-                                                      uv_ptr + (size_t)r_start * uv_stride, w)) r_start++;
-                        while (r_end > r_start &&
-                               is_black_letterbox_row(y_ptr + (size_t)(r_end - 1u) * y_stride,
-                                                      uv_ptr + (size_t)(r_end - 1u) * uv_stride, w)) r_end--;
-                    }
-                    if (zf_still_try_grade_lv3d(y_ptr, uv_ptr, w, h, y_stride, uv_stride,
-                                                r_start, r_end, lut_cfg, fast_8x2)) {
-                        used_fast_lv3d = 1;
-                        (void)__atomic_fetch_add(&sy->burst_fast_lut_hits, 1u, __ATOMIC_RELAXED);
-                    }
-                }
-
-                if (!used_fast_lv3d) {
-                    if (!got_cache_lock) {
-                        uint64_t lk_t0 = read_cntvct_el0();
-                        while ((read_cntvct_el0() - lk_t0) < 9600000ull) { /* 400 ms cap */
-                            if (__atomic_exchange_n(&sy->lut_cache_lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
-                                got_cache_lock = 1;
-                                break;
-                            }
-                            __asm__ volatile("yield" ::: "memory");
-                        }
-                    }
-                    if (got_cache_lock) {
-                        for (row = 0u; row < h; ++row) {
-                            dcache_inv_nodsb_range(y_ptr + (size_t)row * y_stride, (size_t)w);
-                            dcache_inv_nodsb_range(uv_ptr + (size_t)row * uv_stride, (size_t)w);
-                        }
-                        __asm__ volatile("dsb sy" ::: "memory");
-
-                        if (w <= 320u && h <= 240u && r_start == 0u && r_end == h) {
-                            while (r_start < r_end &&
-                                   is_black_letterbox_row(y_ptr + (size_t)r_start * y_stride,
-                                                          uv_ptr + (size_t)r_start * uv_stride, w)) r_start++;
-                            while (r_end > r_start &&
-                                   is_black_letterbox_row(y_ptr + (size_t)(r_end - 1u) * y_stride,
-                                                          uv_ptr + (size_t)(r_end - 1u) * uv_stride, w)) r_end--;
-                        }
-                        for (row = r_start; row < r_end; ++row) {
-                            uint8_t *yr;
-                            uint8_t *uvr;
-                            if (w >= 2000u && (row & 127u) == 0u && row > r_start) {
-                                uint32_t live_ep = __atomic_load_n(&sy->capture_epoch, __ATOMIC_ACQUIRE);
-                                uint32_t live_tier = zf_still_burst_tier(w, 0u);
-                                if (live_ep != epoch || live_tier >= 1u) {
-                                    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
-                                    if (zf_still_try_grade_lv3d(y_ptr, uv_ptr, w, h, y_stride, uv_stride,
-                                                                row, r_end, lut_cfg, (live_tier >= 2u) ? 1u : 0u)) {
-                                        (void)__atomic_fetch_add(&sy->burst_fast_lut_hits, 1u, __ATOMIC_RELAXED);
-                                        break;
-                                    }
-                                }
-                            }
-                            yr = y_ptr + (size_t)row * y_stride;
-                            uvr = uv_ptr + (size_t)row * uv_stride;
-                            if (row + 1u < r_end) {
-                                __builtin_prefetch(yr + y_stride, 0, 0);
-                                __builtin_prefetch(uvr + uv_stride, 0, 0);
-                            }
-                            misses += z8_cache_row_strength(cube, cache, yr, uvr, yr, uvr, w, strength);
-                            dcache_civac_nodsb_range(yr, (size_t)w);
-                            dcache_civac_nodsb_range(uvr, (size_t)w);
-                        }
-                        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
-                    }
-                }
-                if (got_cache_lock) {
-                    __atomic_store_n(&sy->lut_cache_lock, 0u, __ATOMIC_RELEASE);
-                }
+                __asm__ volatile("dsb sy" ::: "memory");
+                while (r_start < r_end &&
+                       is_black_letterbox_row(y_ptr + (size_t)r_start * y_stride,
+                                              uv_ptr + (size_t)r_start * uv_stride, w)) r_start++;
+                while (r_end > r_start &&
+                       is_black_letterbox_row(y_ptr + (size_t)(r_end - 1u) * y_stride,
+                                              uv_ptr + (size_t)(r_end - 1u) * uv_stride, w)) r_end--;
             }
 
-            if (w >= 2000u) {
+            /* V8.6.5: Unified single-pass fused 33^3/17^3 LUT + Mist/HDF + Leak + Aperiodic Grain2D + Sem1 Guard */
+            did_work = zf_still_try_grade_fused(y_ptr, uv_ptr, y_pa, w, h, y_stride, uv_stride,
+                                                r_start, r_end, epoch, lut_cfg, s33,
+                                                1u | (is_fast_sem ? 2u : 0u), t0, &post_fp);
+            if (did_work && w >= 2000u) {
                 uint32_t cur_seq  = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
                 uint32_t cur_done = __atomic_load_n(&sy->still_lut_done, __ATOMIC_ACQUIRE);
+                (void)__atomic_fetch_add(&sy->burst_fast_lut_hits, 1u, __ATOMIC_RELAXED);
                 __atomic_store_n(&sy->still_lut_done_ep, epoch, __ATOMIC_RELEASE);
                 while (cur_done < cur_seq) {
                     if (__atomic_compare_exchange_n(&sy->still_lut_done, &cur_done, cur_done + 1u,
@@ -4301,10 +4499,20 @@ void zf_lut_on_jpeg_encode(const void *local_desc)
                     }
                 }
             }
+            if (__atomic_fetch_sub(&sy->still_part_in_flight[part], 1u, __ATOMIC_ACQ_REL) == 1u) {
+                __atomic_store_n(&sy->still_job_t0[part], 0ull, __ATOMIC_RELEASE);
+            }
             (void)__atomic_fetch_sub(&sy->still_in_flight, 1u, __ATOMIC_ACQ_REL);
+
+            /* P2-2 fix: unclaim dedup slot and do NOT record success when no grading occurred! */
+            if (!did_work) {
+                __atomic_store_n(&st->dedup_v845[dedup_slot].y_addr, 0ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&sy->lut_dedup_post_fp[dedup_slot], 0u,   __ATOMIC_RELEASE);
+                st->hits_bypass = st->hits_bypass + 1u;
+                goto out;
+            }
         }
 
-        post_fp = zf_still_sample_fp(cy_va, cuv_va, w, h, y_stride, uv_stride, 0, 1);
         __atomic_store_n(&zf_sync()->lut_dedup_post_fp[dedup_slot], post_fp, __ATOMIC_RELEASE);
 
         dt = read_cntvct_el0() - t0;
@@ -4316,7 +4524,6 @@ void zf_lut_on_jpeg_encode(const void *local_desc)
         }
 
         st->hits_graded = st->hits_graded + 1u;
-        st->total_misses += misses;
         st->total_pixels += (uint64_t)w * (uint64_t)h;
     }
 
@@ -4335,13 +4542,14 @@ void zf_lut_lv_tick(void)
     zf_lut_ensure_defaults();
     st->hits_lv_calls = st->hits_lv_calls + 1u;
 
-    /* Deferred one-shot boot config/.cube load on ISP LV_S2 task (outside DISPVDSR SET_PLANE!). */
+    /* Deferred one-shot boot config/.cube load on ISP LV_S2 task (non-blocking trylock, P1-2!). */
     if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE) == 0u) {
-        lock_loader(st);
-        if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE) == 0u) {
-            load_config_on_boot_locked(st);
+        if (try_lock_loader(st)) {
+            if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE) == 0u) {
+                load_config_on_boot_locked(st);
+            }
+            unlock_loader(st);
         }
-        unlock_loader(st);
     }
 
     apply_pending_controls(st);
@@ -4358,8 +4566,7 @@ void zf_lut_lv_tick(void)
             uint32_t d = __atomic_load_n(&st->cfg_save_delay, __ATOMIC_RELAXED);
             if (d > 0u) {
                 __atomic_store_n(&st->cfg_save_delay, d - 1u, __ATOMIC_RELAXED);
-            } else {
-                lock_loader(st);
+            } else if (try_lock_loader(st)) {
                 if (st->cfg_dirty) {
                     save_config_locked(st);
                 }
@@ -4369,8 +4576,7 @@ void zf_lut_lv_tick(void)
             uint32_t cd = __atomic_load_n(&st->cache_save_delay, __ATOMIC_RELAXED);
             if (cd > 0u) {
                 __atomic_store_n(&st->cache_save_delay, cd - 1u, __ATOMIC_RELAXED);
-            } else {
-                lock_loader(st);
+            } else if (try_lock_loader(st)) {
                 if (st->cache_dirty) {
                     save_mipu_cache_locked(st);
                 }
@@ -4524,15 +4730,22 @@ int zf_plugin_init(ZfStubState *stub)
     st->flags = stub->flags;
     st->plugin_version = stub->plugin_version;
     st->cntfrq_hz = read_cntfrq_el0();
+    {
+        uint64_t dczid;
+        __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+        st->dczid_el0 = (uint32_t)dczid;
+    }
     zf_lut_ensure_defaults();
     if (!st->still_sc0_obj) {
         uint8_t *raw_sc0 = (uint8_t *)0;
         uint32_t sc_type = 0u;
-        void *sc_obj = alloc_zf_buf((uint32_t)sizeof(ZfHdfScratch) + 64u, &raw_sc0, &sc_type);
+        void *sc_obj = alloc_zf_buf((uint32_t)sizeof(ZfStillFusedScratch) + 64u, &raw_sc0, &sc_type);
         if (sc_obj && raw_sc0) {
             uint64_t aligned = ((uint64_t)(uintptr_t)raw_sc0 + 63ull) & ~63ull;
-            uint64_t cached  = zf_mem_to_cacheable(aligned, (uint64_t)sizeof(ZfHdfScratch));
+            uint64_t cached  = zf_mem_to_cacheable(aligned, (uint64_t)sizeof(ZfStillFusedScratch));
             if (cached != 0ull) {
+                zero_u32((uint32_t *)(uintptr_t)cached, (uint32_t)(sizeof(ZfStillFusedScratch) / 4u));
+                dcache_civac_range((void *)(uintptr_t)cached, sizeof(ZfStillFusedScratch));
                 st->still_sc0_obj = sc_obj;
                 st->still_sc0_ptr = (uint8_t *)(uintptr_t)cached;
             } else {
@@ -4543,11 +4756,13 @@ int zf_plugin_init(ZfStubState *stub)
     if (!st->still_sc1_obj) {
         uint8_t *raw_sc1 = (uint8_t *)0;
         uint32_t sc_type = 0u;
-        void *sc_obj = alloc_zf_buf((uint32_t)sizeof(ZfHdfScratch) + 64u, &raw_sc1, &sc_type);
+        void *sc_obj = alloc_zf_buf((uint32_t)sizeof(ZfStillFusedScratch) + 64u, &raw_sc1, &sc_type);
         if (sc_obj && raw_sc1) {
             uint64_t aligned = ((uint64_t)(uintptr_t)raw_sc1 + 63ull) & ~63ull;
-            uint64_t cached  = zf_mem_to_cacheable(aligned, (uint64_t)sizeof(ZfHdfScratch));
+            uint64_t cached  = zf_mem_to_cacheable(aligned, (uint64_t)sizeof(ZfStillFusedScratch));
             if (cached != 0ull) {
+                zero_u32((uint32_t *)(uintptr_t)cached, (uint32_t)(sizeof(ZfStillFusedScratch) / 4u));
+                dcache_civac_range((void *)(uintptr_t)cached, sizeof(ZfStillFusedScratch));
                 st->still_sc1_obj = sc_obj;
                 st->still_sc1_ptr = (uint8_t *)(uintptr_t)cached;
             } else {
@@ -4557,7 +4772,7 @@ int zf_plugin_init(ZfStubState *stub)
     }
     if (!st->lv_buf_obj) {
         static const struct { uint32_t cnt; uint32_t slot_sz; } k_lv_pools[2] = {
-            { 4u, 0x00300000u }, /* 4 x 3.0 MiB = 12.0 MiB (EVF 1280x960 NV16 & 2048x960 NV12) */
+            { 4u, 0x00280000u }, /* 4 x 2.5 MiB = 10.0 MiB (EVF 1280x960 NV16 = 2.344 MiB) */
             { 3u, 0x00280000u }, /* 3 x 2.5 MiB =  7.5 MiB fallback */
         };
         uint32_t pi;

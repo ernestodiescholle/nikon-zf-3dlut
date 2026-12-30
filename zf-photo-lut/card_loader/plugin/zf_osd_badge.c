@@ -291,6 +291,22 @@ static int badge_paint_surface_seen(volatile ZfOsdBadgeState *state,
             uint8_t first = 0u;
             uint8_t old_tag = (old_tid != 0u) ? (uint8_t)(ZF_OSD_BADGE_ALPHA_BASE + old_tid) : 0u;
             int uniform = 1, has_old_tag = 0;
+            /* V8.7.4: 5-point fast probe (3 rows dc civac instead of 30 rows x 68 B) for intact badge. */
+            if (tag_id != 0u && old_tid == tag_id) {
+                volatile uint8_t *r_top = s->alpha + (uint64_t)old_y * s->astride + x;
+                volatile uint8_t *r_mid = s->alpha + (uint64_t)(old_y + (h >> 1)) * s->astride + x;
+                volatile uint8_t *r_bot = s->alpha + (uint64_t)(old_y + h - 1u) * s->astride + x;
+                uint8_t expect = (uint8_t)(ZF_OSD_BADGE_ALPHA_BASE + tag_id);
+                badge_dcache_civac_nodsb((const void *)r_top, w);
+                badge_dcache_civac_nodsb((const void *)r_mid, w);
+                badge_dcache_civac_nodsb((const void *)r_bot, w);
+                __asm__ volatile("dsb sy" ::: "memory");
+                if (r_top[0] == expect && r_top[w - 1u] == expect &&
+                    r_mid[w >> 1] == expect &&
+                    r_bot[0] == expect && r_bot[w - 1u] == expect) {
+                    return 1;
+                }
+            }
             for (row = old_y; row < old_y + h; ++row) {
                 badge_dcache_civac_nodsb((const void *)(s->alpha + (uint64_t)row * s->astride + x), w);
             }
@@ -652,6 +668,34 @@ void zf_osd_badge_sync(volatile ZfOsdBadgeState *state, const ZfOsdBadgeDraw *dr
     if (!state || !draw) return;
     if (__atomic_exchange_n(&state->busy, 1u, __ATOMIC_ACQUIRE)) return;
     badge_sync_locked(state, draw);
+    __atomic_store_n(&state->busy, 0u, __ATOMIC_RELEASE);
+}
+
+/* V8.7.4: Single-unit active front-buffer VSync sync (low-cost 60 Hz zero-flicker guard). */
+void zf_osd_badge_sync_unit(volatile ZfOsdBadgeState *state, uint64_t disp_base,
+                            const ZfOsdBadgeDraw *draw)
+{
+    uint32_t tag_id, min_w, min_h;
+    ZfOsdBadgeSurface s;
+
+    if (!state || !draw) return;
+    if (__atomic_exchange_n(&state->busy, 1u, __ATOMIC_ACQUIRE)) return;
+
+    tag_id = (draw->tag_id <= ZF_OSD_BADGE_TAG_MAX) ? (uint32_t)draw->tag_id : 0u;
+    if (tag_id == 0u) {
+        if (state->planes[0] || state->planes[1] || state->planes[2]) {
+            badge_sync_locked(state, draw);
+        }
+        __atomic_store_n(&state->busy, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    min_w = ZF_OSD_BADGE_DEFAULT_X + ZF_OSD_BADGE_DEFAULT_W;
+    min_h = ZF_OSD_BADGE_SLOT0_Y + ZF_OSD_BADGE_DEFAULT_H;
+    if (badge_acquire_unit(disp_base, &s, min_w, min_h)) {
+        (void)badge_paint_surface_seen(state, &s, draw,
+                                       (uintptr_t *)0, (uint32_t *)0, 0u);
+    }
     __atomic_store_n(&state->busy, 0u, __ATOMIC_RELEASE);
 }
 

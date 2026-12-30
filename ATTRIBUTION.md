@@ -12,7 +12,7 @@
    - 参考范围：`zf-photo-lut/src/z8_lut_host.{c,h}` 中的纯整数 33³ 四面体插值与 4 MiB 分桶 NV16 (4:2:2) 缓存算法（参考 `modules/lut-3d/lut_core/`，固定提交 `80f3a63bf7f56cbee4738c138c46f388f0c49529`，`GPL-3.0-only`）。
 3. **控制协议与本仓库原创部分**
    - `zf-photo-lut/src/z8_lut_control.{c,h}` 采用单写多读代际控制协议。
-   - 全部 Nikon Zf C3.01 适配代码（Route A `src/` 与 Route B `card_loader/` 的 ABI v3 桩参考源码、V8.4.9 插件源码、4 槽独立影子显存池、NEON 融合核、OSD/角标/菜单适配及离线工具）均为针对 Nikon Zf 独立编写。
+   - 全部 Nikon Zf C3.01 适配代码（Route A `src/` 与 Route B `card_loader/` 的 ABI v3 桩参考源码、V8.7.4 插件源码、4 槽独立影子显存池、NEON 融合核、`dy1d_64` 亮度增量表、单显示单元 60 Hz 5 点快速探针 OSD 徽章、OSD/角标/菜单适配及离线工具）均为针对 Nikon Zf 独立编写。
 
 ## 排除与隐私声明
 

@@ -22,6 +22,7 @@
 /* Verified Zf C3.01 Camera State & CH2 Display Driver (0x0A02F84A88) */
 #define ZF_SHOOT_MODE_VA               0x0000000a03e5c3f8ull /* prop 0x00001f8c: 0=Photo, 1=Video (546 refs) */
 #define ZF_BW_MODE_VA                  0x0000000a03e5c158ull /* prop 0x06000015: 0=Color, 1=B&W Monochrome */
+#define ZF_NATIVE_GRAIN_PHOTO_VA       0x0000000a03e5b358ull /* prop 0x06006714: 0=Off, 1=On (Nikon native Photo Film Grain) */
 #define ZF_STILL_IMB_LAYOUT_SEL_VA     0x0000000a04001f20ull /* 0=Normal, 1=HSFC+ C15/C30, 2/3=Video */
 #define ZF_DISP_DRV_DIM_VA             0x0000000a02f84d7cull /* u32 buf_w | (buf_h << 16) */
 #define ZF_DISP_DRV_Y_STRIDE_VA        0x0000000a02f84d80ull /* u16 */

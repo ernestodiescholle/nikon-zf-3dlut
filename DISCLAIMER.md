@@ -15,6 +15,9 @@
   - 菜单异常、按键响应迟缓或配置未保存；
   - 极端快速连拍下掉速、卡顿、死机或读卡指示灯常亮；
   - 个别成片未正确应用 LUT/效果、出现色彩/纹理异常或拍摄任务中断。
+- **功能自动禁用/互锁与真 3D 快门节奏提醒**：
+  - 为防止资源争抢与硬件超时，**开启某些功能后会自动禁用/隐藏另一些互斥功能**（例如真 3D 模式下柔光/HDF 与仿真胶片颗粒互斥、流光实时取景预览禁用、原厂照片颗粒与插件仿真颗粒互斥），属于主动保护机制而非故障。
+  - 开启 **真 3D 模式（Mode 1 / 2 / 3）** 后，**请勿过快连续按快门**；否则后台 24MP 调色任务积压过多，会触发**掉帧保护（取景降帧、读写灯常亮）**，极端情况下可能触发原厂硬件超时**死机/快门关闭保护**。
 - **严禁将本项目用于不可重拍的关键任务、商业拍摄、婚礼/纪实/新闻等对可靠性要求极高的场景**，除非您已具备完整备份机与原厂纯净状态回退方案。
 
 ## 3. 硬件损坏、数据丢失与保修风险
@@ -49,5 +52,7 @@
 This is an **unofficial, experimental, work-in-progress research project** for Nikon Zf (C3.01), **not affiliated with or endorsed by Nikon Corporation**. It is provided **"AS IS"** under **`GPL-3.0-only`** without any warranty whatsoever.
 
 **ACTIVE DEVELOPMENT NOTICE:** This project is still actively being optimized and **is NOT guaranteed to be bug-free**. Unexpected issues (LiveView flicker/glitches, stutter, freeze under extreme bursts, missed effects, or corrupted/lost card data) may occur. **Do NOT rely on it for critical, commercial, or irreplaceable shoots.** You assume **100% of the risk** (including voided warranty, data loss, or permanent hardware bricking if protected flash regions are ever touched).
+
+**FEATURE INTERLOCKS & TRUE 3D SHUTTER CADENCE:** To protect hardware stability, enabling certain features automatically disables/hides conflicting ones (e.g. Mist/HDF vs. plugin Film Grain and LiveView Light Leak preview in True 3D Modes 1/2/3; Nikon native Film Grain vs. plugin Film Grain across all modes). When using **True 3D modes**, **do NOT press the shutter too rapidly**: excessive background task backlog can trigger frame-drop protection or watchdog/shutter-closed freeze protection.
 
 No Nikon proprietary firmware, NOR dumps, encryption keys, calibration data, precompiled binaries, personal photos, or commercial LUT files are included in this repository.
