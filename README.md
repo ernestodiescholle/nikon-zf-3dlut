@@ -25,6 +25,19 @@
 
 ---
 
+## In-Camera Menu Screenshots
+
+Captured directly from a Nikon Zf running Stock C 3.01 (`Ver.03.01.00`):
+
+| | |
+| :---: | :---: |
+| ![Photo Shooting Menu](docs/images/menu_main.jpg)<br>**Photo Shooting Menu** — `3D LUT`, `Look Tuning`, `Mist Filter`, `Film Grain`, `Light Leak` | ![3D LUT Selection](docs/images/menu_lut_list.jpg)<br>**3D LUT List** — up to 32 `.cube` / `.z8c` slots auto-scanned from `LUT/` |
+| ![3D LUT Base Controls](docs/images/menu_lut_params.jpg)<br>**3D LUT Controls** — `LUT Strength`, Picture Control `Base` / `Contrast` / `Saturation` / `Brightness`, and `Midtone` gamma | ![Look Tuning Submenu](docs/images/menu_look_tuning.jpg)<br>**Look Tuning** — Fujifilm-style `Highlight`, `Shadow`, `Colour`, `Color Chrome`, `Chrome Blue`, `WB` shifts & per-LUT `.rcp` recipes |
+| ![Mist Filter Submenu](docs/images/menu_mist_filter.jpg)<br>**Mist Filter** — White & Black Mist (`1/4`, `1/2`, `1`) | ![Film Grain Submenu](docs/images/menu_film_grain.jpg)<br>**Film Grain** — Color Neg & B&W Neg (`L`, `M`, `H`) |
+| ![Light Leak Submenu](docs/images/menu_light_leak.jpg)<br>**Light Leak** — Still & LiveView warm/retro light leak presets | |
+
+---
+
 ## 2. Two-Layer Architecture & Core Features
 
 1. **One-time minimal EG stub (`--edition stock`):** Patches **14 out of 2,048** 64 KiB NOR units inside the EG region (`22..1229`). Bootloader (`0..21`) and `SNOR_USER` / factory calibration (`1230..2047`) are **never** touched.
