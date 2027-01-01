@@ -147,11 +147,12 @@ def run_tool(cmd: list[str], cwd: Path) -> str:
 
 def compile_stub() -> dict:
     xpack_bin = resolve_xpack_bin()
-    gcc = str(xpack_bin / "aarch64-none-elf-gcc.exe")
-    ld = str(xpack_bin / "aarch64-none-elf-ld.exe")
-    objcopy = str(xpack_bin / "aarch64-none-elf-objcopy.exe")
-    objdump = str(xpack_bin / "aarch64-none-elf-objdump.exe")
-    nm = str(xpack_bin / "aarch64-none-elf-nm.exe")
+    exe = ".exe" if (xpack_bin / "aarch64-none-elf-gcc.exe").is_file() else ""
+    gcc = str(xpack_bin / f"aarch64-none-elf-gcc{exe}")
+    ld = str(xpack_bin / f"aarch64-none-elf-ld{exe}")
+    objcopy = str(xpack_bin / f"aarch64-none-elf-objcopy{exe}")
+    objdump = str(xpack_bin / f"aarch64-none-elf-objdump{exe}")
+    nm = str(xpack_bin / f"aarch64-none-elf-nm{exe}")
 
     BUILD.mkdir(parents=True, exist_ok=True)
     cflags = [

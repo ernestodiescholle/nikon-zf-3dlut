@@ -5589,10 +5589,20 @@ static __attribute__((noinline)) void fx_apply_still_light_leak(
     if (y_max > h)  y_max  = h;
     if (roi_x0 >= roi_x1 || y_min >= y_max) return;
 
+    /* Zero full 128-node row buffers so 4-tap cubic B-spline reads at rounded ROI boundaries
+     * NEVER sample stale ZfHdfScratch garbage as a vertical stripe! */
+    for (gx = 0u; gx < FX_LEAK_GW; ++gx) {
+        ls->row_m[gx] = 0u;
+        ls->row_s[gx] = 0u;
+    }
     hm1    = (h > 1u) ? (h - 1u) : 1u;
     a0     = (roi_x0 & ~1u) >> 3;
     a1     = ((roi_x1 + 15u) >> 3) + 1u;
-    if (a1 >= FX_LEAK_MAX_ANC) a1 = FX_LEAK_MAX_ANC - 1u;
+    {
+        uint32_t max_anc = (w >> 3) + 1u;
+        if (max_anc >= FX_LEAK_MAX_ANC) max_anc = FX_LEAK_MAX_ANC - 1u;
+        if (a1 > max_anc) a1 = max_anc;
+    }
     step   = (h >= 2000u) ? 8u : ((h >= 1000u) ? 4u : 1u);
 
     p0_ly  = ls->anc0_ly; p0_cb = ls->anc0_cb; p0_cr = ls->anc0_cr;
@@ -6716,9 +6726,17 @@ static __attribute__((noinline)) FX_COLD int fx_build_still_leak_setup(
     if (roi_x1 > w) roi_x1 = w;
     if (y_max > h)  y_max  = h;
     if (roi_x0 >= roi_x1 || y_min >= y_max) return 0;
+    for (gx = 0u; gx < FX_LEAK_GW; ++gx) {
+        ls->row_m[gx] = 0u;
+        ls->row_s[gx] = 0u;
+    }
     a0 = (roi_x0 & ~1u) >> 3;
     a1 = ((roi_x1 + 15u) >> 3) + 1u;
-    if (a1 >= FX_LEAK_MAX_ANC) a1 = FX_LEAK_MAX_ANC - 1u;
+    {
+        uint32_t max_anc = (w >> 3) + 1u;
+        if (max_anc >= FX_LEAK_MAX_ANC) max_anc = FX_LEAK_MAX_ANC - 1u;
+        if (a1 > max_anc) a1 = max_anc;
+    }
     *out_gx_min = gx_min; *out_gx_max = gx_max;
     *out_roi_x0 = roi_x0; *out_roi_x1 = roi_x1;
     *out_y_min  = y_min;  *out_y_max  = y_max;

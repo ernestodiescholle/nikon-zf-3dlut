@@ -109,6 +109,17 @@ _Static_assert(sizeof(ZfMenuEvent) == 32u, "ZfMenuEvent must be 32 bytes");
 _Static_assert(sizeof(ZfMenuPt) == 80u, "ZfMenuPt must be 80 bytes");
 
 typedef struct {
+    int8_t  highlight;    /* -2..+4 (0=neutral; + harder/brighter, - softer/rolled-off) */
+    int8_t  shadow;       /* -2..+4 (0=neutral; + deeper/darker, - lifted/open) */
+    int8_t  color;        /* -4..+4 (saturation) */
+    uint8_t chrome;       /* 0=Off, 1=Weak, 2=Strong */
+    uint8_t chrome_blue;  /* 0=Off, 1=Weak, 2=Strong */
+    int8_t  wb_rb;        /* -4..+4 (Red/Blue warm/cool shift) */
+    int8_t  wb_gm;        /* -4..+4 (Green/Magenta shift) */
+    uint8_t recipe_mode;  /* 1=Per LUT (.rcp, default), 0=Global (ZFLUT.CFG) */
+} ZfLookTuning;
+
+typedef struct {
     uint8_t  valid;         /* +0 */
     uint8_t  is_cube_text;  /* +1 */
     uint8_t  grid;          /* +2 */
@@ -531,6 +542,24 @@ typedef struct {
     uint32_t  shutter_cb_last_held;
     uint64_t  orig_auto_bkt_avail_va;
     uint8_t   shutter_inj_pkt[56] __attribute__((aligned(8))); /* unused in r4; kept for layout stability */
+
+    /* Look Tuning & Per-Slot .rcp Recipes */
+    ZfLookTuning      tuning;
+    uint32_t          tuning_pid_used;
+    uint32_t          tuning_hash;
+    volatile uint32_t rcp_dirty;
+    uint32_t          active_slot_has_rcp;
+    uint32_t          rcp_load_count;
+    uint32_t          rcp_save_count;
+    int32_t           rcp_last_rc;
+    ZfMenuPt          tuning_pt;
+    uint64_t          tuning_evgs[9];
+    ZfMenuRow         tuning_rows[9];
+    uint8_t           tuning_row_alt[9];
+    uint8_t           tuning_pad[3];
+    uint16_t          tuning_row_utf16[9][32];
+    uint16_t          tuning_sum_utf16[16];
+    char              last_saved_cfg_v886[384];
 } ZfPluginState;
 
 _Static_assert(__builtin_offsetof(ZfPluginState, slots) == 0x260u, "slots offset mismatch");
@@ -620,6 +649,7 @@ static inline ZfPluginSync *zf_sync(void)
 
 /* Plugin internal exports */
 void zf_lut_on_151_start(const void *engine);
+void zf_record_still_capture_start(void);
 void zf_lut_on_jpeg_encode(const void *local_desc);
 uint32_t zf_still_burst_tier(uint32_t w, uint32_t is_fx_stage);
 uint32_t zf_still_grain_preempt_mode(uint32_t w);
@@ -642,6 +672,10 @@ void zf_lut_toggle_cfg_readonly(void);
 void zf_lut_save_config_now(void);
 void zf_lut_save_cache_now(void);
 void zf_lut_mark_cfg_dirty(void);
+void zf_lut_mark_rcp_dirty(void);
+void zf_lut_tuning_cycle_row(uint32_t row_idx);
+void zf_lut_tuning_reset_all(void);
+void zf_lut_tuning_format_all(void);
 int32_t zf_lut_export_diag_log(void);
 void zf_lut_ensure_defaults(void);
 void zf_lut_refresh_summary(void);
