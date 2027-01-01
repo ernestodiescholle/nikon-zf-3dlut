@@ -1073,29 +1073,20 @@ void zf_lut_attach_native_menu(void)
         st->orig_photo_refresh_va = (uint64_t)(uintptr_t)ZF_ORIG_PHOTO_REFRESH;
     }
 
-    if (stock_slot_q0 == 0ull) {
-        chosen_pid    = ZF_LUT_PICKER_PID_STOCK;
-        chosen_reg_va = PICKER_REG_STOCK_VA;
-        mist_pid      = ZF_MIST_PICKER_PID_STOCK;
-        mist_reg_va   = MIST_REG_STOCK_VA;
-        grain_pid     = ZF_GRAIN_PICKER_PID_STOCK;
-        grain_reg_va  = GRAIN_REG_STOCK_VA;
-        leak_pid      = ZF_LEAK_PICKER_PID_STOCK;
-        leak_reg_va   = LEAK_REG_STOCK_VA;
-        date_pid      = ZF_DATE_PICKER_PID_STOCK;
-        date_reg_va   = DATE_REG_STOCK_VA;
-    } else {
-        chosen_pid    = ZF_LUT_PICKER_PID_ZFMODS;
-        chosen_reg_va = PICKER_REG_ZFMODS_VA;
-        mist_pid      = ZF_MIST_PICKER_PID_ZFMODS;
-        mist_reg_va   = MIST_REG_ZFMODS_VA;
-        grain_pid     = ZF_GRAIN_PICKER_PID_ZFMODS;
-        grain_reg_va  = GRAIN_REG_ZFMODS_VA;
-        leak_pid      = ZF_LEAK_PICKER_PID_ZFMODS;
-        leak_reg_va   = LEAK_REG_ZFMODS_VA;
-        date_pid      = ZF_DATE_PICKER_PID_ZFMODS;
-        date_reg_va   = DATE_REG_ZFMODS_VA;
-    }
+    /* Always use the 5 verified unused dummy page registry slots 0x69e..0x6a2.
+     * On Stock C 3.01, slots 0x61e..0x620 are LIVE 720x480 Nikon HUD/shooting pages
+     * (meta_cnt=0xc on 0x61e) — overwriting them blanks overlays and freezes LiveView! */
+    (void)stock_slot_q0;
+    chosen_pid    = ZF_LUT_PICKER_PID_ZFMODS;
+    chosen_reg_va = PICKER_REG_ZFMODS_VA;
+    mist_pid      = ZF_MIST_PICKER_PID_ZFMODS;
+    mist_reg_va   = MIST_REG_ZFMODS_VA;
+    grain_pid     = ZF_GRAIN_PICKER_PID_ZFMODS;
+    grain_reg_va  = GRAIN_REG_ZFMODS_VA;
+    leak_pid      = ZF_LEAK_PICKER_PID_ZFMODS;
+    leak_reg_va   = LEAK_REG_ZFMODS_VA;
+    date_pid      = ZF_DATE_PICKER_PID_ZFMODS;
+    date_reg_va   = DATE_REG_ZFMODS_VA;
 
     st->orig_photo_row_count = cur_count;
     st->picker_pid_used      = chosen_pid;
@@ -1103,9 +1094,9 @@ void zf_lut_attach_native_menu(void)
     st->grain_pid_used       = grain_pid;
     st->leak_pid_used        = leak_pid;
     st->date_pid_used        = date_pid;
-    st->edition_is_zfmods    = (cur_count != STOCK_PHOTO_COUNT ||
-                                st->orig_photo_refresh_va != (uint64_t)(uintptr_t)ZF_ORIG_PHOTO_REFRESH ||
-                                chosen_pid != ZF_LUT_PICKER_PID_STOCK) ? 1u : 0u;
+    st->edition_is_zfmods    = (stock_slot_q0 != 0ull ||
+                                cur_count != STOCK_PHOTO_COUNT ||
+                                st->orig_photo_refresh_va != (uint64_t)(uintptr_t)ZF_ORIG_PHOTO_REFRESH) ? 1u : 0u;
 
     for (i = 0u; i < 16u; ++i) {
         st->photo_evg0_dyn[i] = zf_lut_photo_evg0[i];
