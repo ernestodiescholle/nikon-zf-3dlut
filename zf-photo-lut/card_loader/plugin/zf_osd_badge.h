@@ -17,6 +17,11 @@
 #define ZF_OSD_BADGE_ALPHA_BASE    224u
 #define ZF_OSD_BADGE_TAG_MAX       8u
 
+/* V8.8.7: Bottom Live-View Tuning HUD bar alpha tags (disjoint from left badge 225..232) */
+#define ZF_LIVE_HUD_ALPHA_TAG0     220u
+#define ZF_LIVE_HUD_ALPHA_TAG1     221u
+#define ZF_LIVE_HUD_BAR_H          30u
+
 /* Display Unit OSD Slot 0 MMIO register offsets */
 #define ZF_DISP_R_CONTROL          0x1200u
 #define ZF_DISP_R_FORMAT           0x2200u
@@ -50,6 +55,20 @@ typedef struct {
 
 _Static_assert(sizeof(ZfOsdBadgeState) == 40u, "ZfOsdBadgeState must be 40 bytes");
 
+typedef struct {
+    uintptr_t planes[3];   /* 3-plane MRU ring of OSD alpha plane VAs */
+    uint32_t  plane_gen[3];
+    uint16_t  plane_y[3];
+    uint16_t  plane_w[3];
+} ZfLiveHudOsdState;
+
+typedef struct {
+    uint8_t     visible;
+    uint8_t     _pad[3];
+    uint32_t    gen;
+    const char *text;
+} ZfLiveHudDraw;
+
 typedef void (*zf_osd_badge_extra_fn)(
     const ZfOsdBadgeSurface *surf,
     uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -70,13 +89,17 @@ void zf_osd_badge_fill_box(const ZfOsdBadgeSurface *s,
                            uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
                            ZfYuva fill, ZfYuva border);
 
-void zf_osd_badge_sync(volatile ZfOsdBadgeState *state, const ZfOsdBadgeDraw *draw);
+void zf_osd_badge_sync(volatile ZfOsdBadgeState *state, const ZfOsdBadgeDraw *draw,
+                       volatile ZfLiveHudOsdState *hud_st, const ZfLiveHudDraw *hud_draw);
 void zf_osd_badge_sync_unit(volatile ZfOsdBadgeState *state, uint64_t disp_base,
-                            const ZfOsdBadgeDraw *draw);
-void zf_osd_badge_pre_flip(volatile ZfOsdBadgeState *state, uint64_t req, const ZfOsdBadgeDraw *draw);
+                            const ZfOsdBadgeDraw *draw,
+                            volatile ZfLiveHudOsdState *hud_st, const ZfLiveHudDraw *hud_draw);
+void zf_osd_badge_pre_flip(volatile ZfOsdBadgeState *state, uint64_t req, const ZfOsdBadgeDraw *draw,
+                           volatile ZfLiveHudOsdState *hud_st, const ZfLiveHudDraw *hud_draw);
 void zf_osd_badge_post_gfx(volatile ZfOsdBadgeState *state,
                            uint32_t disp_idx, uint32_t layer_mask, uint32_t buf_idx,
-                           const ZfOsdBadgeDraw *draw);
+                           const ZfOsdBadgeDraw *draw,
+                           volatile ZfLiveHudOsdState *hud_st, const ZfLiveHudDraw *hud_draw);
 
 /* Shared verified AT S1E1R address helpers (implemented in zf_photo_fx.c) */
 uint64_t zf_mem_to_pa(uint64_t addr, uint64_t len);

@@ -587,8 +587,8 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
         for (i = base; i < base + ZFLUT_DEDUP_PART_SLOTS; ++i) {
             if (__atomic_load_n(&ps->fx_dedup_pa_v845[i], __ATOMIC_ACQUIRE) == y_pa &&
                 __atomic_load_n(&ps->fx_dedup_wh_v845[i], __ATOMIC_ACQUIRE) == wh &&
-                __atomic_load_n(&sy->fx_dedup_cfg[i],     __ATOMIC_ACQUIRE) == fx_cfg) {
-                uint32_t s_post = __atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE);
+                __atomic_load_n(&zf_fx_dedup()->fx_dedup_cfg[i],     __ATOMIC_ACQUIRE) == fx_cfg) {
+                uint32_t s_post = __atomic_load_n(&zf_fx_dedup()->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE);
                 if (s_post == live_fp || s_post == 0xffffffffu) {
                     want_fx = 0;
                     break;
@@ -615,10 +615,10 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     if (want_fx) {
         fx_dedup_idx = base + (__atomic_fetch_add(&sy->fx_dedup_seq[part], 1u, __ATOMIC_ACQ_REL) &
                                (ZFLUT_DEDUP_PART_SLOTS - 1u));
-        __atomic_store_n(&sy->fx_dedup_post_fp[fx_dedup_idx],      0xffffffffu, __ATOMIC_RELAXED);
+        __atomic_store_n(&zf_fx_dedup()->fx_dedup_post_fp[fx_dedup_idx],      0xffffffffu, __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_pre_fp_v845[fx_dedup_idx],  live_fp,     __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_wh_v845[fx_dedup_idx],      wh,          __ATOMIC_RELAXED);
-        __atomic_store_n(&sy->fx_dedup_cfg[fx_dedup_idx],          fx_cfg,      __ATOMIC_RELAXED);
+        __atomic_store_n(&zf_fx_dedup()->fx_dedup_cfg[fx_dedup_idx],          fx_cfg,      __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_ep_v845[fx_dedup_idx],      eff_ep,      __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_lut_cfg_v845[fx_dedup_idx], lut_cfg,     __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_pa_v845[fx_dedup_idx],      y_pa,        __ATOMIC_RELEASE);
@@ -648,7 +648,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     sp.date_mode     = ZF_PHOTO_FX_DATE_OFF;
     sp.cell_shift    = (want_fx && ZF_PHOTO_FX_MIST_IS_HDF(mist_mode))
         ? fx_choose_hdf_cell_shift(w, h) : 5u;
-    sp.grain_seed    = (want_fx && !shed_fx_tier2) ? fx_seed(__atomic_fetch_add(&st->frame_seq, 1u, __ATOMIC_RELAXED)) : 0u;
+    sp.grain_seed    = (want_fx && !shed_fx_tier2) ? fx_seed(__atomic_fetch_add(&zf_sync()->fx_frame_seq, 1u, __ATOMIC_RELAXED)) : 0u;
     sp.leak_seed     = (want_fx && leak_mode != ZF_PHOTO_FX_LEAK_OFF)
         ? fx_resolve_shot_leak_seed(st, sy, eff_ep, leak_mode) : 0u;
     sp.is_bw         = (*(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) ? 1u : 0u;
@@ -692,7 +692,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
             if (fx_us > ps->still_fx_max_us) ps->still_fx_max_us = fx_us;
             __atomic_store_n(&sy->still_fx_done_ep, eff_ep, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&sy->fx_dedup_post_fp[fx_dedup_idx], post_fp, __ATOMIC_RELEASE);
+        __atomic_store_n(&zf_fx_dedup()->fx_dedup_post_fp[fx_dedup_idx], post_fp, __ATOMIC_RELEASE);
         st->processed_frames = st->processed_frames + 1u;
     }
     if (w >= ZF_STILL_FULL_MIN_W) {
@@ -714,7 +714,7 @@ static inline void fx_lv_guard_init(volatile ZfLvPipeCache *c)
     uint32_t i;
     if (c->magic == ZF_LV_CACHE_MAGIC) return;
     c->guard_next = 0u;
-    c->busy = 0u;
+    zf_sync()->pipe_busy = 0u;
     c->frame_seq = 0u;
     c->last_bypass_reason = 0u;
     for (i = 0u; i < ZF_LV_GUARD_SLOTS; ++i) {
@@ -743,7 +743,7 @@ void zf_photo_fx_init(void)
     }
     for (i = 0u; i < (uint32_t)sizeof(ZfPhotoFxState); ++i) raw[i] = 0u;
     st->version   = ZF_PHOTO_FX_VERSION;
-    st->frame_seq = 1u;
+    zf_sync()->fx_frame_seq = 1u;
     st->lv_warmup = 8u; /* Cold-boot lens-handshake / DMA-ring settle cooldown */
     __asm__ volatile("dmb ishst" ::: "memory");
     st->magic = ZF_PHOTO_FX_MAGIC;
@@ -871,7 +871,7 @@ static uint32_t fx_roll_fresh_leak_seed(volatile ZfPhotoFxState *st, uint32_t av
     uint32_t rtc_s = *(const volatile uint32_t *)(uintptr_t)ZF_RTC_SEC2000_VA;
     uint32_t ep = __atomic_load_n(&zf_sync()->capture_epoch, __ATOMIC_ACQUIRE);
     uint32_t mix = ep ^ (uint32_t)cnt ^ (uint32_t)(cnt >> 17) ^
-                   (rtc_s * 0x85ebca6bu) ^ (st->frame_seq * 0x27d4eb2du) ^
+                   (rtc_s * 0x85ebca6bu) ^ (zf_sync()->fx_frame_seq * 0x27d4eb2du) ^
                    (st->lv_frames * 0x165667b1u);
     uint32_t s = fx_seed(mix ^ 0x4c45414bu);
     if (s == 0u || s == avoid_seed) {
@@ -1050,6 +1050,26 @@ static void fx_build_badge_draw(volatile ZfPhotoFxState *st, ZfOsdBadgeDraw *dra
 
 typedef void (*zf_osd_gfx_done_cb_fn)(uint32_t disp_idx, uint32_t layer_mask, uint32_t buf_idx);
 
+static int fx_build_live_hud_draw(ZfLiveHudDraw *hd, char *text_buf, uint32_t cap)
+{
+    uint32_t gen = 0u;
+    uint32_t disp = fx_disp_state();
+    uint32_t ui_page = fx_ui_page_id_lockfree();
+    int open = zf_lut_get_live_hud_info(&gen, text_buf, cap);
+    if (open < 0) return 0;
+    if (open && disp <= 1u && ui_page == 5u && !fx_is_hsfc_active() && fx_shoot_mode() != 1u) {
+        hd->visible = 1u;
+        hd->gen     = gen;
+        hd->text    = text_buf;
+    } else {
+        hd->visible = 0u;
+        hd->gen     = 0u;
+        hd->text    = (const char *)0;
+    }
+    hd->_pad[0] = hd->_pad[1] = hd->_pad[2] = 0u;
+    return 1;
+}
+
 static int fx_badge_active_or_tracked(volatile const ZfPhotoFxState *st)
 {
     uint32_t eff_grain = (st->grain_mode != 0u && zf_photo_fx_native_grain_active() == 0u)
@@ -1074,7 +1094,8 @@ static void zf_photo_fx_osd_gfx_done_cb(uint32_t disp_idx, uint32_t layer_mask, 
     st->gfx_cb_hits = st->gfx_cb_hits + 1u;
     fx_build_badge_draw(st, &draw);
     st->last_badge_tag = (uint32_t)draw.tag_id;
-    zf_osd_badge_post_gfx(&st->badge, disp_idx, layer_mask, buf_idx, &draw);
+    zf_osd_badge_post_gfx(&st->badge, disp_idx, layer_mask, buf_idx, &draw,
+                          (volatile ZfLiveHudOsdState *)0, (const ZfLiveHudDraw *)0);
 }
 
 /* Front-buffer safety-net badge sync: when zf_osd_badge_pre_flip already painted the back-buffer
@@ -1085,16 +1106,18 @@ static void fx_update_badge(volatile ZfPhotoFxState *st, int force)
     (void)force;
     fx_build_badge_draw(st, &draw);
     st->last_badge_tag = (uint32_t)draw.tag_id;
-    zf_osd_badge_sync(&st->badge, &draw);
+    zf_osd_badge_sync(&st->badge, &draw, (volatile ZfLiveHudOsdState *)0, (const ZfLiveHudDraw *)0);
 }
 
-/* V8.7.4: 60 Hz single-unit front-buffer badge guard (paired with 5-point fast probe). */
+/* V8.7.4: 60 Hz single-unit front-buffer badge guard (paired with 5-point fast probe).
+ * V8.8.7 R2: NEVER touch Live-Tuning HUD inside hardware VSync/GFX interrupts! */
 static void fx_update_badge_unit(volatile ZfPhotoFxState *st, uint64_t disp_base)
 {
     ZfOsdBadgeDraw draw;
     fx_build_badge_draw(st, &draw);
     st->last_badge_tag = (uint32_t)draw.tag_id;
-    zf_osd_badge_sync_unit(&st->badge, disp_base, &draw);
+    zf_osd_badge_sync_unit(&st->badge, disp_base, &draw,
+                           (volatile ZfLiveHudOsdState *)0, (const ZfLiveHudDraw *)0);
 }
 
 static void fx_attach_vsync_hooks(volatile ZfPhotoFxState *st, int count_heal);
@@ -1591,12 +1614,12 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
                   (now_pop_tick - prev_pop_tick) > 6000000ull) ? 1 : 0; /* > 250 ms pause */
     __atomic_store_n(&st->last_pop_tick, now_pop_tick, __ATOMIC_RELEASE);
 
-    if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    if (__atomic_exchange_n(&zf_sync()->pipe_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
         int acquired = 0;
         uint64_t wait_t0 = fx_read_cntvct();
         while ((fx_read_cntvct() - wait_t0) < 48000ull) {
             __asm__ volatile("yield" ::: "memory");
-            if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            if (__atomic_exchange_n(&zf_sync()->pipe_busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
                 acquired = 1;
                 break;
             }
@@ -1878,7 +1901,7 @@ release_out:
     if (lv3d) {
         fx_lv3d_release_slot(lv3d_idx);
     }
-    __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&zf_sync()->pipe_busy, 0u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -1901,12 +1924,17 @@ void zf_photo_fx_lv_submit_before(uint64_t *regs)
     if ((req & 7ull) != 0ull || zf_mem_to_pa(req, 0x10ull) == 0ull) return;
     cmd_type = *(const volatile uint32_t *)(uintptr_t)req;
     if (cmd_type >= 1u && cmd_type <= 4u) {
-        /* Pre-paint MIST/GRN/M+G/HDF badge into OSD back-buffer / ROI plane BEFORE VSync commit! */
+        /* Pre-paint MIST/GRN/M+G/HDF badge & Live-Tuning HUD bar BEFORE VSync commit! */
         ZfOsdBadgeDraw draw;
+        ZfLiveHudDraw hud_draw;
+        char hud_text[48];
         fx_build_badge_draw(st, &draw);
+        int valid = fx_build_live_hud_draw(&hud_draw, hud_text, (uint32_t)sizeof(hud_text));
         st->last_badge_tag = (uint32_t)draw.tag_id;
-        if (draw.tag_id != 0u || st->badge.planes[0] || st->badge.planes[1] || st->badge.planes[2]) {
-            zf_osd_badge_pre_flip(&st->badge, req, &draw);
+        if (draw.tag_id != 0u || (valid && hud_draw.visible != 0u) ||
+            st->live_hud_osd.planes[0] || st->live_hud_osd.planes[1] || st->live_hud_osd.planes[2] ||
+            st->badge.planes[0] || st->badge.planes[1] || st->badge.planes[2]) {
+            zf_osd_badge_pre_flip(&st->badge, req, &draw, valid ? &st->live_hud_osd : 0, valid ? &hud_draw : 0);
             st->osd_pre_flips = st->osd_pre_flips + 1u;
         }
         return;
@@ -1951,13 +1979,13 @@ void zf_photo_fx_invalidate_lv_pair(void)
     volatile ZfLvPipeCache *cache = zf_lv_pipe_cache();
     int acquired = 0;
     if (st->magic != ZF_PHOTO_FX_MAGIC) return;
-    if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_exchange_n(&zf_sync()->pipe_busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
         acquired = 1;
     } else {
         uint64_t wait_t0 = fx_read_cntvct();
         while ((fx_read_cntvct() - wait_t0) < 48000ull) {
             __asm__ volatile("yield" ::: "memory");
-            if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            if (__atomic_exchange_n(&zf_sync()->pipe_busy, 1u, __ATOMIC_ACQUIRE) == 0u) {
                 acquired = 1;
                 break;
             }
@@ -1978,7 +2006,7 @@ void zf_photo_fx_invalidate_lv_pair(void)
         cache->last_bypass_reason = 0u;
     }
     __asm__ volatile("dmb ishst" ::: "memory");
-    __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&zf_sync()->pipe_busy, 0u, __ATOMIC_RELEASE);
 }
 
 void zf_photo_fx_lv_disp_after(uint64_t *regs)
@@ -2029,6 +2057,20 @@ void zf_photo_fx_tick(void)
             uint32_t new_s = fx_roll_fresh_leak_seed(st, old_s);
             __atomic_store_n(&st->lv_leak_baked_epoch, cur_ep, __ATOMIC_RELEASE);
             __atomic_store_n(&st->lv_leak_seed, new_s, __ATOMIC_RELEASE);
+        }
+    }
+    {
+        uint32_t hud_tracked = (st->live_hud_osd.planes[0] || st->live_hud_osd.planes[1] || st->live_hud_osd.planes[2]) ? 1u : 0u;
+        if (zf_lut_state()->live_hud_open != 0u || hud_tracked != 0u) {
+            ZfLiveHudDraw hud_draw;
+            char hud_text[48];
+            if (!fx_build_live_hud_draw(&hud_draw, hud_text, (uint32_t)sizeof(hud_text))) return;
+            /* Probe both rotating front planes each task tick. hud_paint_one
+             * skips intact planes. Never dispatch HUD work from VSync/GFX. */
+            zf_osd_badge_sync_unit(&st->badge, ZF_DISP1_BASE, (const ZfOsdBadgeDraw *)0,
+                                   &st->live_hud_osd, &hud_draw);
+            zf_osd_badge_sync_unit(&st->badge, ZF_DISP0_BASE, (const ZfOsdBadgeDraw *)0,
+                                   &st->live_hud_osd, &hud_draw);
         }
     }
 }
@@ -2135,15 +2177,15 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         for (i = base; i < base + ZFLUT_DEDUP_PART_SLOTS; ++i) {
             if (__atomic_load_n(&ps->fx_dedup_pa_v845[i], __ATOMIC_ACQUIRE) == y_pa &&
                 __atomic_load_n(&ps->fx_dedup_wh_v845[i], __ATOMIC_ACQUIRE) == wh &&
-                __atomic_load_n(&sy->fx_dedup_cfg[i],     __ATOMIC_ACQUIRE) == cfg) {
-                uint32_t s_post = __atomic_load_n(&sy->fx_dedup_post_fp[i],     __ATOMIC_ACQUIRE);
+                __atomic_load_n(&zf_fx_dedup()->fx_dedup_cfg[i],     __ATOMIC_ACQUIRE) == cfg) {
+                uint32_t s_post = __atomic_load_n(&zf_fx_dedup()->fx_dedup_post_fp[i],     __ATOMIC_ACQUIRE);
                 uint32_t s_pre  = __atomic_load_n(&ps->fx_dedup_pre_fp_v845[i], __ATOMIC_ACQUIRE);
                 uint32_t s_ep   = __atomic_load_n(&ps->fx_dedup_ep_v845[i],     __ATOMIC_ACQUIRE);
                 if (s_post == 0xffffffffu) {
                     uint64_t w_t0 = fx_read_cntvct();
                     uint64_t w_cap = (mmio == ZF_JPEG1_MMIO || w < ZF_STILL_FULL_MIN_W) ? 5280000ull : 12000000ull; /* 220ms JPEG1 / 500ms JPEG0 */
                     (void)__atomic_fetch_add(&sy->dedup_wait_hits, 1u, __ATOMIC_RELAXED);
-                    while (__atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
+                    while (__atomic_load_n(&zf_fx_dedup()->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
                            (fx_read_cntvct() - w_t0) < w_cap) {
                         __asm__ volatile("yield" ::: "memory");
                     }
@@ -2237,10 +2279,10 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
 
         dedup_idx = base + (__atomic_fetch_add(&sy->fx_dedup_seq[part], 1u, __ATOMIC_ACQ_REL) &
                             (ZFLUT_DEDUP_PART_SLOTS - 1u));
-        __atomic_store_n(&sy->fx_dedup_post_fp[dedup_idx],        0xffffffffu, __ATOMIC_RELAXED);
+        __atomic_store_n(&zf_fx_dedup()->fx_dedup_post_fp[dedup_idx],        0xffffffffu, __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_pre_fp_v845[dedup_idx],    live_fp,     __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_wh_v845[dedup_idx],        wh,          __ATOMIC_RELAXED);
-        __atomic_store_n(&sy->fx_dedup_cfg[dedup_idx],            cfg,         __ATOMIC_RELAXED);
+        __atomic_store_n(&zf_fx_dedup()->fx_dedup_cfg[dedup_idx],            cfg,         __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_ep_v845[dedup_idx],        eff_ep,      __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_lut_cfg_v845[dedup_idx],   cur_lut_cfg, __ATOMIC_RELAXED);
         __atomic_store_n(&ps->fx_dedup_pa_v845[dedup_idx],        y_pa,        __ATOMIC_RELEASE);
@@ -2249,7 +2291,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         st->dedup_cfg = cfg;
         st->last_w    = w;
         st->last_h    = h;
-        seq = __atomic_fetch_add(&st->frame_seq, 1u, __ATOMIC_RELAXED);
+        seq = __atomic_fetch_add(&zf_sync()->fx_frame_seq, 1u, __ATOMIC_RELAXED);
 
         /* Atomic WBWA leak-seed latch shared with zf_still_try_grade_fused */
         leak_seed = fx_resolve_shot_leak_seed(st, sy, eff_ep, leak_mode);
@@ -2303,7 +2345,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
             if (!fs) {
                 /* P2-2 fix: unclaim dedup slot & do NOT count skipped FX as processed! */
                 __atomic_store_n(&ps->fx_dedup_pa_v845[dedup_idx], 0ull, __ATOMIC_RELEASE);
-                __atomic_store_n(&sy->fx_dedup_post_fp[dedup_idx], 0u,   __ATOMIC_RELEASE);
+                __atomic_store_n(&zf_fx_dedup()->fx_dedup_post_fp[dedup_idx], 0u,   __ATOMIC_RELEASE);
                 st->skipped_frames = st->skipped_frames + 1u;
                 return;
             }
@@ -2350,7 +2392,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
     }
     post_fp = zf_still_sample_fp(y_va, uv_va, w, h, stride, uvstride,
                                  (yuv_fmt == 1u) ? 1 : 0, 1);
-    __atomic_store_n(&sy->fx_dedup_post_fp[dedup_idx], post_fp, __ATOMIC_RELEASE);
+    __atomic_store_n(&zf_fx_dedup()->fx_dedup_post_fp[dedup_idx], post_fp, __ATOMIC_RELEASE);
     st->processed_frames = st->processed_frames + 1u;
     __asm__ volatile("dmb ishst" ::: "memory");
 }

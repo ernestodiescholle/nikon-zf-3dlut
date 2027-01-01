@@ -341,6 +341,7 @@ typedef struct {
     uint32_t          shadow_wr_idx;
     volatile uint32_t shadow_grades;
     volatile uint64_t last_lv_grade_tick;
+    ZfLiveHudOsdState live_hud_osd;
 } ZfPhotoFxState;
 
 _Static_assert(sizeof(ZfPhotoFxState) <= ZF_PHOTO_FX_RAM_SIZE, "ZfPhotoFxState exceeds WBWA slot");

@@ -137,7 +137,7 @@ _Static_assert(ZFLUT_CACHE_OFFSET + sizeof(ZfStill33Lut) <= ZFLUT_FIT_WORK_OFFSE
 _Static_assert(ZFLUT_FIT_WORK_OFFSET + ZF_MIPU_FIT_WORK_BYTES <= ZFLUT_BASE_CUBE_OFFSET, "FIT_WORK overflow");
 _Static_assert(ZFLUT_BASE_CUBE_OFFSET + sizeof(Z8Cube) <= ZFLUT_ALLOC_BYTES, "ZFLUT_BASE_CUBE overflow");
 
-#define ZFLUT_BOUNCE_BYTES 1024u       /* Low-DRAM stack bounce for A:\ NoC group12 DMA */
+#define ZFLUT_BOUNCE_BYTES 512u       /* Low-DRAM stack bounce for A:\ NoC group12 DMA */
 #define CACHE_LINE_BYTES   64u
 
 static const uint8_t k_file_magic[8] = { 'Z', 'F', 'L', 'U', 'T', '8', 'C', '1' };
@@ -1173,16 +1173,9 @@ static int cmp_u16_ci(const uint16_t *a, const uint16_t *b)
     return (*a < *b) ? -1 : 1;
 }
 
-static void lock_loader(ZfPluginState *st)
-{
-    ZfPluginSync *sy = zf_sync();
-    (void)st;
-    while (__atomic_exchange_n(&sy->loader_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-}
-
-static int try_lock_loader(ZfPluginState *st)
+/* Release can be preempted by UI. Never spin in a menu callback.
+ * Busy actions leave the setting unchanged; saves remain pending. */
+static int __attribute__((noinline,noclone)) try_lock_loader(ZfPluginState *st)
 {
     (void)st;
     return (__atomic_exchange_n(&zf_sync()->loader_lock, 1u, __ATOMIC_ACQUIRE) == 0u) ? 1 : 0;
@@ -1436,7 +1429,7 @@ uint32_t zf_lut_scan_cards(void)
 {
     ZfPluginState *st = zf_lut_state();
     uint32_t n;
-    lock_loader(st);
+    if (!try_lock_loader(st)) return st->slot_count;
     n = scan_cards_locked(st);
     unlock_loader(st);
     return n;
@@ -1514,7 +1507,7 @@ static int feed_cube_decim_line(Z8Cube *cube, char *line, uint32_t *src_grid,
     return z8_cube_line(cube, line);
 }
 
-/* Stream-parse a raw Adobe .cube text file through 1 KiB low-DRAM stack bounce buffer.
+/* Stream-parse a raw Adobe .cube text file through one-sector low-DRAM stack bounce buffer.
  * Supports 17^3..33^3 natively and streaming decimation for 34^3..65^3 (incl. 64^3/65^3 -> 33^3).
  * Kept noinline so its stack frame never inflates select_slot_locked or overlaps MIPU fitting. */
 static int __attribute__((noinline)) load_cube_text_stream(int fd, Z8Cube *cube, uint32_t *out_bytes,
@@ -2346,11 +2339,58 @@ static inline void invalidate_s33_cache(uint32_t *cache)
     }
 }
 
+/* R4: signed fields [0..34] seven sliders, [35..43] strength, [44..59] slot.
+ * One CAS includes every row, including the full -4 to +4 WB excursion. */
+#define EDIT_STRENGTH 35u
+#define EDIT_SLOT 44u
+#define EDIT_VALUES ((1ull << EDIT_SLOT) - 1ull)
+_Static_assert(sizeof(ZfLookTuning) == 8 && __builtin_offsetof(ZfLookTuning, recipe_mode) == 7,
+               "HUD slider byte layout");
+
+static int32_t bounded(int32_t v, int32_t lo, int32_t hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int32_t edit_delta(uint64_t edits, uint32_t shift, uint32_t bits)
+{
+    return (int32_t)((int64_t)(edits << (64u - shift - bits)) >> (64u - bits));
+}
+
+static uint32_t edit_slot(const ZfPluginState *st, uint64_t edits)
+{
+    int32_t n = (int32_t)st->slot_count + 1;
+    int32_t v = ((int32_t)st->active_slot + edit_delta(edits, EDIT_SLOT, 16u)) % n;
+    return (uint32_t)(v < 0 ? v + n : v);
+}
+
+static const int8_t edit_lo[8] = {-2,-2,-4,0,0,-4,-4,0};
+static const int8_t edit_hi[8] = {4,4,4,2,2,4,4,100};
+
+static uint32_t edit_values(ZfLookTuning *t, uint32_t pct, uint64_t edits)
+{
+    unsigned char *p = (unsigned char *)t;
+    for (uint32_t i = 0; i < 7; ++i) {
+        p[i] = (uint8_t)bounded((int8_t)p[i] + edit_delta(edits, i * 5u, 5u), edit_lo[i], edit_hi[i]);
+    }
+    return (uint32_t)bounded((int32_t)pct + edit_delta(edits, EDIT_STRENGTH, 9u), 0, 100);
+}
+
+/* While the worker owns loader_lock, LV may read this immutable scalar
+ * snapshot. The eighth byte is a nonzero strength code, not recipe_mode. */
+typedef union { ZfLookTuning t; uint64_t bits; } HudValues;
+static void publish_preview(ZfPluginState *st, ZfLookTuning t, uint32_t pct)
+{
+    HudValues v = { .t = t };
+    v.t.recipe_mode = (uint8_t)(pct + 1u);
+    __atomic_store_n(&st->hud_fit_preview, v.bits, __ATOMIC_RELEASE);
+}
+
 /* Atomically switch active LUT:
  *  - 0 = OFF (SAFE bypass, frees 4.25 MiB allocation cleanly, zero leak).
  *  - 1..slot_count = double-buffer load first so corrupt new LUT NEVER drops the active LUT;
  *    falls back to in-place reuse only if heap cannot allocate a second 4.25 MiB block. */
-static int32_t ZF_COLD select_slot_core_locked(ZfPluginState *st, uint32_t slot_1based, int apply_slot_rcp)
+static int32_t ZF_COLD select_slot_batch_locked(ZfPluginState *st, uint32_t slot_1based, int apply_slot_rcp, uint64_t edits)
 {
     int fd = -1;
     void *new_obj = (void *)0;
@@ -2428,12 +2468,20 @@ static int32_t ZF_COLD select_slot_core_locked(ZfPluginState *st, uint32_t slot_
         zf_lut_tuning_format_all();
     }
 
+    if (edits) {
+        st->strength_pct = edit_values(&st->tuning, st->strength_pct, edits);
+        st->tuning_hash = zf_tuning_hash(&st->tuning);
+        publish_preview(st, st->tuning, st->strength_pct);
+    }
+
     /* Fast path (Mode 0 Dual-HW): reuse cached MIPU grade in < 0.1 ms with ZERO SD I/O or refit! */
     if (st->lv_mode == ZFLUT_MODE_DUAL_HW && st->strength_pct > 0u) {
         uint32_t cached_grid = 0u;
         const ZfMipuGrade *hit = mipu_cache_lookup_locked(st, slot_1based, st->strength_pct, &cached_grid);
         if (hit) {
-            if (st->cube_buf_slot != slot_1based) {
+            if (st->cube_buf_slot != slot_1based || prev_slot != slot_1based) {
+                /* A retained working cube may contain different recipe edits. */
+                st->cube_buf_slot = 0u;
                 z8_ctl_disable(&zf_sync()->ctl);
                 mirror_ctl_state(st);
             }
@@ -2632,6 +2680,11 @@ fail:
     update_summary_label(st);
     __atomic_store_n(&zf_sync()->pc_sync_pending, 1u, __ATOMIC_RELEASE);
     return st->load_rc;
+}
+
+static int32_t ZF_COLD select_slot_core_locked(ZfPluginState *st, uint32_t slot, int recipe)
+{
+    return select_slot_batch_locked(st, slot, recipe, 0ull);
 }
 
 static int32_t ZF_COLD select_slot_locked(ZfPluginState *st, uint32_t slot_1based)
@@ -3253,7 +3306,7 @@ static void make_cache_path_from_cfg(const ZfPluginState *st, char out_path[48])
     out_path[last_sep + i] = '\0';
 }
 
-/* Isolated noinline streaming SD cache reader (1 KiB low-DRAM bounce inside read_exact). */
+/* Isolated noinline streaming SD cache reader (one-sector low-DRAM bounce inside read_exact). */
 static void __attribute__((noinline)) load_mipu_cache_from_card_locked(ZfPluginState *st)
 {
     static const char *const k_cache_probe[4] = {
@@ -3349,7 +3402,7 @@ static void __attribute__((noinline)) load_mipu_cache_from_card_locked(ZfPluginS
     st->cache_last_rc = 0;
 }
 
-/* Isolated noinline streaming SD cache writer using 1 KiB low-DRAM stack bounce for ADMA2. */
+/* Isolated noinline streaming SD cache writer using one-sector low-DRAM stack bounce for ADMA2. */
 static void __attribute__((noinline)) save_mipu_cache_locked(ZfPluginState *st)
 {
     __attribute__((aligned(64))) uint8_t bounce[ZFLUT_BOUNCE_BYTES];
@@ -3535,7 +3588,7 @@ static void load_config_on_boot_locked(ZfPluginState *st)
 void zf_lut_save_config_now(void)
 {
     ZfPluginState *st = zf_lut_state();
-    lock_loader(st);
+    if (!try_lock_loader(st)) { mark_cfg_dirty_debounced(st); return; }
     save_config_locked(st);
     unlock_loader(st);
 }
@@ -3543,7 +3596,7 @@ void zf_lut_save_config_now(void)
 void zf_lut_save_cache_now(void)
 {
     ZfPluginState *st = zf_lut_state();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     if (st->cache_dirty) {
         save_mipu_cache_locked(st);
     }
@@ -3730,7 +3783,7 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
     int fd;
 
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return -1;
     resolve_cfg_path_locked(st);
     freq = st->cntfrq_hz;
     act_path = (st->active_slot > 0u && st->active_slot <= st->slot_count &&
@@ -4061,7 +4114,6 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
             p = append_u16_list(buf, p, sizeof(buf), mr->lv_t2, 6u);
         }
         {
-            volatile const ZfPngServiceState *ps = zf_png_service_state();
             volatile const ZfPhotoFxState *fx = zf_photo_fx_state();
             volatile const ZfLvPipeCache *lc = zf_lv_pipe_cache();
             const ZfPluginSync *sy = zf_sync();
@@ -4095,7 +4147,7 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
                 st->osd_sys_fmt, st->osd_cm_fmt, st->osd_sys_subm, st->osd_hw_fb, st->osd_hw_a, st->osd_sys_fb,
                 st->osd_redraw_cnt, st->osd_flip_cnt, st->osd_sent_miss_cnt, st->osd_pool_cnt,
                 st->osd_alias_par, st->osd_p3_ctrl, st->osd_p3_cfg, st->osd_p3_en,
-                ps->before_calls, ps->matched_calls, ps->paired_after, ps->replaced_calls, ps->overflow_skips,
+                sy->png_before_calls, sy->png_matched_calls, sy->png_paired_after, sy->png_replaced_calls, sy->png_overflow_skips,
                 fx->mist_mode, fx->grain_mode, fx->processed_frames, fx->skipped_frames, fx->hsfc_bypasses,
                 fx->lv_frames, fx->lv_delayed, fx->lv_fallbacks, lc->frame_seq, st->mist_pid_used, st->grain_pid_used,
                 cycles_to_us(fx->lv_last_cycles, freq), cycles_to_us(fx->lv_max_cycles, freq),
@@ -4216,15 +4268,14 @@ void zf_lut_mark_rcp_dirty(void)
     zf_lut_state()->rcp_dirty = 1u;
 }
 
-static void ZF_COLD rebake_tuning_locked(ZfPluginState *st)
+static int ZF_COLD rebake_tuning_locked(ZfPluginState *st)
 {
     Z8Cube *work;
     const Z8Cube *base;
     st->tuning_hash = zf_tuning_hash(&st->tuning);
-    if (st->active_slot == 0u) return;
+    if (st->active_slot == 0u) return 0;
     if (!st->owned_buf_ptr || st->cube_buf_slot != st->active_slot) {
-        (void)select_slot_core_locked(st, st->active_slot, 0);
-        return;
+        return select_slot_core_locked(st, st->active_slot, 0);
     }
     work = (Z8Cube *)st->owned_buf_ptr;
     base = (const Z8Cube *)(st->owned_buf_ptr + ZFLUT_BASE_CUBE_OFFSET);
@@ -4236,7 +4287,8 @@ static void ZF_COLD rebake_tuning_locked(ZfPluginState *st)
     }
     z8_ctl_reconfigure_end(&zf_sync()->ctl);
 
-    if (st->lv_mode != ZFLUT_MODE_DUAL_HW) {
+    if (!lv_mode_needs_mipu_grade(st->lv_mode)) {
+        g_mipu_grade.flags = 0u;
         sync_mipu_from_state(st);
     } else {
         uint32_t hit_grid = 0u;
@@ -4255,13 +4307,14 @@ static void ZF_COLD rebake_tuning_locked(ZfPluginState *st)
         sync_mipu_from_state(st);
     }
     zf_photo_fx_invalidate_lv_pair();
+    return 0;
 }
 
 void ZF_COLD zf_lut_tuning_cycle_row(uint32_t row_idx)
 {
     ZfPluginState *st = zf_lut_state();
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     switch (row_idx) {
     case 0u: st->tuning.highlight   = (st->tuning.highlight >= 4)   ? -2 : (int8_t)(st->tuning.highlight + 1); break;
     case 1u: st->tuning.shadow      = (st->tuning.shadow >= 4)      ? -2 : (int8_t)(st->tuning.shadow + 1); break;
@@ -4303,7 +4356,7 @@ void ZF_COLD zf_lut_tuning_reset_all(void)
 {
     ZfPluginState *st = zf_lut_state();
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     tuning_reset_sliders(&st->tuning);
     rebake_tuning_locked(st);
     st->rcp_dirty = 1u;
@@ -4317,7 +4370,7 @@ int32_t zf_lut_select_slot(uint32_t slot_1based)
     ZfPluginState *st = zf_lut_state();
     int32_t rc;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return -1;
     if (!st->scan_attempted) {
         (void)scan_cards_locked(st);
     }
@@ -4403,7 +4456,7 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
             /* Fast Mode-0 cache hit skipped loading Z8Cube; reload OUTSIDE reconfigure_begin/end! */
             uint32_t old_pct = st->strength_pct;
             __atomic_store_n(&st->strength_pct, pct, __ATOMIC_RELEASE);
-            if (select_slot_locked(st, st->active_slot) != 0) {
+            if (select_slot_core_locked(st, st->active_slot, 0) != 0) {
                 __atomic_store_n(&st->strength_pct, old_pct, __ATOMIC_RELEASE);
             }
         }
@@ -4418,8 +4471,9 @@ void zf_lut_set_strength(uint32_t pct)
 {
     ZfPluginState *st = zf_lut_state();
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     set_strength_locked(st, pct);
+    if (st->strength_pct == pct) st->rcp_dirty = 1u;
     unlock_loader(st);
 }
 
@@ -4432,7 +4486,6 @@ void zf_lut_cycle_strength_menu(void)
     if (cur == 0u) next = 100u;
     else if (cur <= 25u) next = 0u;
     else next = ((cur - 1u) / 25u) * 25u;
-    st->rcp_dirty = 1u;
     zf_lut_set_strength(next);
 }
 
@@ -4447,7 +4500,7 @@ void zf_lut_cycle_pc_base(void)
 {
     ZfPluginState *st = zf_lut_state();
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     st->pc_base_preset = (uint8_t)((st->pc_base_preset + 1u) % ZFLUT_PC_BASE_COUNT);
     apply_pc_recipe_change_locked(st);
     unlock_loader(st);
@@ -4458,7 +4511,7 @@ void zf_lut_cycle_pc_contrast(void)
     ZfPluginState *st = zf_lut_state();
     int32_t next;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     next = (int32_t)st->pc_contrast_q + 2;
     if (next > 12) next = -12;
     st->pc_contrast_q = (int8_t)next;
@@ -4471,7 +4524,7 @@ void zf_lut_cycle_pc_sat(void)
     ZfPluginState *st = zf_lut_state();
     int32_t next;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     next = (int32_t)st->pc_sat_q + 2;
     if (next > 12) next = -12;
     st->pc_sat_q = (int8_t)next;
@@ -4484,7 +4537,7 @@ void zf_lut_cycle_pc_bright(void)
     ZfPluginState *st = zf_lut_state();
     int32_t next;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     next = (int32_t)st->pc_bright_q + 2;
     if (next > 6) next = -6;
     st->pc_bright_q = (int8_t)next;
@@ -4498,7 +4551,7 @@ void zf_lut_cycle_post_gamma(void)
     uint32_t cur, next;
     int need_rebake;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     cur = __atomic_load_n(&st->post_gamma_idx, __ATOMIC_ACQUIRE);
     if (cur >= ZFLUT_POST_GAMMA_COUNT) cur = ZFLUT_POST_GAMMA_DEFAULT;
     next = (cur == 0u) ? (ZFLUT_POST_GAMMA_COUNT - 1u) : (cur - 1u);
@@ -4535,7 +4588,7 @@ void zf_lut_toggle_lv_mode(void)
     ZfPluginState *st = zf_lut_state();
     uint32_t cur, next;
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     cur = st->lv_mode;
     /* Cycle: 0 Dual-HW -> 3 HW-LV + True 3D Still -> 1 3D-LV + True 3D Still -> 2 Still 3D Only -> 0 */
     if (cur == ZFLUT_MODE_DUAL_HW) next = ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL;
@@ -4632,56 +4685,295 @@ void zf_lut_toggle_cfg_readonly(void)
 {
     ZfPluginState *st = zf_lut_state();
     zf_lut_ensure_defaults();
-    lock_loader(st);
+    if (!try_lock_loader(st)) return;
     st->cfg_readonly = st->cfg_readonly ? 0u : 1u;
     /* Explicit user toggle writes READONLY flag once; afterward all auto-saves are blocked. */
     save_config_core_locked(st, 1);
     unlock_loader(st);
 }
 
-static void apply_pending_controls(ZfPluginState *st)
+static uint32_t hud_append_i32_signed(char *dst, uint32_t pos, uint32_t cap, int32_t v)
+{
+    if (pos + 2u >= cap) return pos;
+    if (v > 0) {
+        dst[pos++] = '+';
+    } else if (v < 0) {
+        dst[pos++] = '-';
+        v = -v;
+    }
+    return zf_append_u64_dec(dst, pos, cap, (uint64_t)(uint32_t)v);
+}
+
+static void ZF_COLD format_live_hud_text(ZfPluginState *st)
+{
+    static const char *const k_names[9] = {
+        "LUT", "STRENGTH", "HIGHLIGHT", "SHADOW",
+        "COLOUR", "CHROME", "CHR BLUE", "WB R/B", "WB G/M",
+    };
+    static const char *const k_lvl[3] = { "OFF", "WEAK", "STRONG" };
+    uint32_t r;
+    char buf[48];
+    uint32_t p = 0u, cap = (uint32_t)sizeof(buf);
+    uint32_t i;
+
+    ZfPluginSync *sy = zf_sync();
+    if (!__atomic_exchange_n(&sy->hud_dirty, 0u, __ATOMIC_ACQ_REL)) return;
+    r = st->live_hud_row;
+    if (r >= 9u) r = 0u;
+    int locked = try_lock_loader(st);
+    HudValues v;
+    uint32_t pct;
+    if (locked) {
+        v.t = st->tuning;
+        pct = st->strength_pct;
+    } else {
+        v.bits = __atomic_load_n(&st->hud_fit_preview, __ATOMIC_ACQUIRE);
+        if (!v.bits || !r) {
+            __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        pct = v.t.recipe_mode - 1u;
+    }
+    uint64_t edits = __atomic_load_n(&sy->edits, __ATOMIC_ACQUIRE);
+    pct = edit_values(&v.t, pct, edits);
+    p = zf_append_u64_dec(buf, p, cap, (uint64_t)(r + 1u));
+    p = zf_str_append(buf, p, cap, "/9 ");
+    p = zf_str_append(buf, p, cap, k_names[r]);
+
+    if (r == 0u) {
+        uint32_t slot = edit_slot(st, edits);
+        if (slot == 0u || slot > st->slot_count) {
+            p = zf_str_append(buf, p, cap, ": < OFF >");
+        } else {
+            const char *lbl = st->slots[slot - 1u].label;
+            uint32_t k = 0u;
+            p = zf_str_append(buf, p, cap, " ");
+            p = zf_append_u64_dec(buf, p, cap, (uint64_t)slot);
+            p = zf_str_append(buf, p, cap, ": < ");
+            while (lbl[k] != '\0' && k < 15u && p + 3u < cap) {
+                char ch = lbl[k++];
+                if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+                else if (ch == '_') ch = ' ';
+                else if (ch < 32 || ch > 126) ch = ' ';
+                buf[p++] = ch;
+            }
+            p = zf_str_append(buf, p, cap, " >");
+        }
+    } else if (r == 1u) {
+        p = zf_str_append(buf, p, cap, ": < ");
+        p = zf_append_u64_dec(buf, p, cap, (uint64_t)pct);
+        p = zf_str_append(buf, p, cap, "% >");
+    } else {
+        p = zf_str_append(buf, p, cap, ": < ");
+        switch (r) {
+        case 2u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.highlight); break;
+        case 3u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.shadow); break;
+        case 4u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.color); break;
+        case 5u: p = zf_str_append(buf, p, cap, k_lvl[v.t.chrome < 3u ? v.t.chrome : 0u]); break;
+        case 6u: p = zf_str_append(buf, p, cap, k_lvl[v.t.chrome_blue < 3u ? v.t.chrome_blue : 0u]); break;
+        case 7u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.wb_rb); break;
+        default: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.wb_gm); break;
+        }
+        p = zf_str_append(buf, p, cap, " >");
+    }
+    if (locked) unlock_loader(st);
+    if (p >= cap) p = cap - 1u;
+    buf[p] = '\0';
+
+    /* LV is the sole publisher. Odd sequences denote an incomplete copy. */
+    uint32_t seq = st->live_hud_gen;
+    __atomic_store_n(&st->live_hud_gen, seq + 1u, __ATOMIC_RELAXED);
+    __asm__ volatile("dmb ishst" ::: "memory");
+    for (i = 0u; i <= p; ++i) {
+        __atomic_store_n(&st->live_hud_text[i], buf[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&st->live_hud_gen, seq + 2u, __ATOMIC_RELEASE);
+
+}
+
+int zf_lut_get_live_hud_info(uint32_t *out_gen, char *out_text, uint32_t out_cap)
+{
+    const ZfPluginState *st = zf_lut_state();
+    uint32_t open, g1, g2, i;
+    open = __atomic_load_n(&st->live_hud_open, __ATOMIC_ACQUIRE);
+    if (!open || !out_text || out_cap < 2u) {
+        if (out_gen) *out_gen = 0u;
+        if (out_text && out_cap > 0u) out_text[0] = '\0';
+        return 0;
+    }
+    g1 = __atomic_load_n(&st->live_hud_gen, __ATOMIC_ACQUIRE);
+    for (i = 0u; i + 1u < out_cap && i < (uint32_t)sizeof(st->live_hud_text); ++i) {
+        char ch = __atomic_load_n(&st->live_hud_text[i], __ATOMIC_RELAXED);
+        out_text[i] = ch;
+        if (ch == '\0') break;
+    }
+    out_text[out_cap - 1u] = '\0';
+    __asm__ volatile("dmb ishld" ::: "memory");
+    g2 = __atomic_load_n(&st->live_hud_gen, __ATOMIC_ACQUIRE);
+    if ((g1 & 1u) || g1 != g2) return -1; /* preserve existing pixels */
+    if (out_gen) *out_gen = g1 >> 1;
+    return (out_text[0] != '\0') ? 1 : 0;
+}
+
+static void queue_edit(ZfPluginState *st, uint32_t shift, int32_t step)
 {
     ZfPluginSync *sy = zf_sync();
-    int32_t sd = __atomic_load_n(&sy->pending_slot_delta, __ATOMIC_RELAXED);
-    int32_t td = __atomic_load_n(&sy->pending_strength_delta, __ATOMIC_RELAXED);
-    if (sd == 0 && td == 0) {
-        return;
-    }
-    /* P1-1/P1-2/P2-1 fix: defer LUT/strength switches while Still JPEG is in flight
-     * and use non-blocking trylock so LV task NEVER spin-deadlocks against UI/JPEG! */
-    if (__atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) != 0u) {
-        return;
-    }
-    if (!try_lock_loader(st)) {
-        return;
-    }
-    sd = __atomic_exchange_n(&sy->pending_slot_delta, 0, __ATOMIC_ACQ_REL);
-    td = __atomic_exchange_n(&sy->pending_strength_delta, 0, __ATOMIC_ACQ_REL);
-
-    if (sd != 0) {
-        if (!st->scan_attempted) {
-            (void)scan_cards_locked(st);
+    uint32_t bits = shift == EDIT_SLOT ? 16u : (shift == EDIT_STRENGTH ? 9u : 5u);
+    int32_t limit = shift == EDIT_SLOT ? 32767 : (shift == EDIT_STRENGTH ? 100 : 8);
+    uint64_t mask = ((1ull << bits) - 1ull) << shift;
+    uint64_t cur = __atomic_load_n(&sy->edits, __ATOMIC_RELAXED), next;
+    __atomic_store_n(&st->edit_ticks, read_cntvct_el0(), __ATOMIC_RELEASE);
+    do {
+        int32_t v = bounded(edit_delta(cur, shift, bits) + step, -limit, limit);
+        /* Do not accumulate invisible overshoot at either end of a slider.
+         * A pending slot may load another .rcp, so keep its edits relative. */
+        if (shift <= EDIT_STRENGTH && !(cur >> EDIT_SLOT)) {
+            uint32_t i = shift / 5u;
+            HudValues base;
+            base.bits = __atomic_load_n(&st->hud_fit_preview, __ATOMIC_ACQUIRE);
+            if (base.bits || !__atomic_load_n(&sy->loader_lock, __ATOMIC_ACQUIRE)) {
+                int32_t value = base.bits
+                    ? (i == 7u ? (int32_t)base.t.recipe_mode - 1 : ((int8_t *)&base.t)[i])
+                    : (i == 7u ? (int32_t)__atomic_load_n(&st->strength_pct, __ATOMIC_RELAXED)
+                               : __atomic_load_n((int8_t *)&st->tuning + i, __ATOMIC_RELAXED));
+                v = bounded(v, edit_lo[i] - value, edit_hi[i] - value);
+            }
         }
-        if (st->slot_count > 0u) {
-            int32_t total = (int32_t)st->slot_count + 1;
-            int32_t next = ((int32_t)st->active_slot + sd) % total;
-            if (next < 0) next += total;
-            (void)select_slot_locked(st, (uint32_t)next);
+        next = (cur & ~mask) | (((uint64_t)v << shift) & mask);
+    } while (!__atomic_compare_exchange_n(&sy->edits, &cur, next, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
+}
+
+static int edits_ready(const ZfPluginState *st)
+{
+    uint64_t now = read_cntvct_el0(), pause = st->cntfrq_hz / 5u;
+    uint64_t last = __atomic_load_n(&st->edit_ticks, __ATOMIC_ACQUIRE);
+    uint64_t end = __atomic_load_n(&st->fit_end_ticks, __ATOMIC_ACQUIRE);
+    return (int64_t)(now - last) >= (int64_t)pause &&
+           (int64_t)(now - end) >= (int64_t)pause;
+}
+
+static inline __attribute__((always_inline)) void apply_controls_locked(ZfPluginState *st)
+{
+    ZfPluginSync *sy = zf_sync();
+    uint64_t edits = __atomic_load_n(&sy->edits, __ATOMIC_ACQUIRE);
+    if (!edits || !edits_ready(st)) return;
+    if ((edits >> EDIT_SLOT) && !st->scan_attempted) {
+        (void)scan_cards_locked(st);
+        return; /* scan may itself reload a changed LUT */
+    }
+    if (!__atomic_compare_exchange_n(&sy->edits, &edits, 0ull, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    uint32_t old_pct = st->strength_pct, target = edit_slot(st, edits);
+    ZfLookTuning old = st->tuning;
+    uint32_t had_rcp = st->active_slot_has_rcp;
+    int rc = 0;
+    if (target != st->active_slot) {
+        /* Apply the edits AFTER the destination recipe and BEFORE lookup/fit. */
+        rc = select_slot_batch_locked(st, target, 1, edits);
+        if (!rc) {
+            if (!target) {
+                st->strength_pct = edit_values(&st->tuning, st->strength_pct, edits);
+                st->tuning_hash = zf_tuning_hash(&st->tuning);
+            }
             ensure_lv_shadow_buf_locked(st);
             trigger_osd_toast(st, 90u);
-            mark_cfg_dirty_debounced(st);
+        }
+    } else {
+        ZfLookTuning next = old;
+        uint32_t pct = edit_values(&next, old_pct, edits);
+        publish_preview(st, next, pct);
+        if (((HudValues){ .t = next }).bits != ((HudValues){ .t = old }).bits) {
+            st->tuning = next;
+            st->strength_pct = pct;
+            rc = rebake_tuning_locked(st);
+        } else if (pct != old_pct) {
+            set_strength_locked(st, pct);
+            if (st->strength_pct != pct) rc = -1;
+        } else {
+            goto done;
         }
     }
-    if (td != 0) {
-        int32_t next_pct = (int32_t)st->strength_pct + td;
-        if (next_pct < 0) next_pct = 0;
-        if (next_pct > 100) next_pct = 100;
-        next_pct = ((next_pct + 12) / 25) * 25;
-        set_strength_locked(st, (uint32_t)next_pct);
-        st->rcp_dirty = 1u;
+    if (rc) {
+        st->strength_pct = old_pct;
+        st->tuning = old;
+        st->tuning_hash = zf_tuning_hash(&old);
+        st->active_slot_has_rcp = had_rcp;
+    } else {
+        if (edits & EDIT_VALUES) st->rcp_dirty = 1u;
         mark_cfg_dirty_debounced(st);
     }
-    unlock_loader(st);
+    format_strength_strings(st);
+    update_summary_label(st);
+    zf_lut_tuning_format_all();
+    if (lv_mode_needs_mipu_grade(st->lv_mode))
+        __atomic_store_n(&st->fit_end_ticks, read_cntvct_el0(), __ATOMIC_RELEASE);
+done:
+    __atomic_store_n(&st->hud_fit_preview, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
+}
+
+static int controls_pending(const ZfPluginSync *sy)
+{
+    return __atomic_load_n(&sy->edits, __ATOMIC_ACQUIRE) != 0ull;
+}
+
+/* Release queue copies its argument. One job per batch, no spin or drain
+ * loop. Leave deltas intact on contention and during shutter activity. */
+static void apply_pending_controls(const void *arg)
+{
+    ZfPluginState *st = zf_lut_state();
+    ZfPluginSync *sy = zf_sync();
+    uint32_t ticket = *(const uint32_t *)arg;
+    /* Only the current ticket may claim the job. A running fit never expires. */
+    if (!__atomic_compare_exchange_n(&sy->control_job, &ticket, 0xffffffffu, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    if (try_lock_loader(st)) {
+        if (!__atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&st->shutter_quiet_frames, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&sy->shutter_inh_want, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&sy->shutter_inh_applied, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&sy->shutter_phys_sw2, __ATOMIC_ACQUIRE)) {
+            if (!__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE)) {
+                load_config_on_boot_locked(st);
+            } else if (controls_pending(sy)) {
+                apply_controls_locked(st);
+            } else if (st->cfg_dirty) {
+                if (!st->cfg_save_delay) save_config_locked(st);
+            } else if (st->cache_dirty && !st->cache_save_delay) {
+                save_mipu_cache_locked(st);
+            }
+        }
+        unlock_loader(st);
+    }
+    __atomic_store_n(&sy->control_job, 0u, __ATOMIC_RELEASE);
+}
+
+static void schedule_controls(ZfPluginState *st)
+{
+    ZfPluginSync *sy = zf_sync();
+    /* POST_JOB returns void. Retry a lost, unclaimed copy after 120 LV ticks. */
+    uint32_t prev = __atomic_load_n(&sy->control_job, __ATOMIC_ACQUIRE);
+    uint32_t arg = st->hits_lv_calls;
+    if (__atomic_load_n(&sy->shutter_inh_want, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sy->shutter_inh_applied, __ATOMIC_ACQUIRE)) return;
+    if (!arg || arg == 0xffffffffu || prev == 0xffffffffu ||
+        (prev && arg - prev < 120u) ||
+        __atomic_load_n(&sy->loader_lock, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sy->shutter_phys_sw2, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&st->shutter_quiet_frames, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE)) {
+        if (controls_pending(sy)) {
+            if (!edits_ready(st)) return;
+        } else if (st->cfg_dirty ? st->cfg_save_delay : (!st->cache_dirty || st->cache_save_delay)) return;
+    }
+    if (__atomic_compare_exchange_n(&sy->control_job, &prev, arg, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ((void (*)(void (*)(const void *), const void *, uint32_t))(uintptr_t)ZF_REL_POST_JOB_VA)(
+            apply_pending_controls, &arg, sizeof(arg));
+    }
 }
 
 /* V8.8.6: Adaptive 6-tier continuous-shutter guardrail (pure SD-card, 0 NOR, 0 NVRAM). */
@@ -4916,6 +5208,18 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
         __atomic_store_n(&sy->shutter_gate_active, (pol != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
     }
 
+    if (rel0 & ZF_BTN0_HUD_SWALLOW) {
+        st->raw_masked_btn0 &= ~(rel0 & ZF_BTN0_HUD_SWALLOW);
+    }
+    if (st->live_hud_open != 0u) {
+        if (!in_lv ||
+            *(const volatile uint32_t *)(uintptr_t)ZF_SHOOT_MODE_VA != 0u ||
+            *(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u ||
+            (cur0 & (ZF_BTN0_SW1 | ZF_SW2_MASK)) != 0u) {
+            st->live_hud_open = 0u;
+        }
+    }
+
     if (rel0 & 0x4000u) {
         if (st->fn_held_lv) {
             uint32_t was_ab = __atomic_exchange_n(&zf_sync()->ab_compare_held, 0u, __ATOMIC_ACQ_REL);
@@ -4926,8 +5230,10 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
                 __atomic_store_n(&zf_sync()->pc_sync_pending, 1u, __ATOMIC_RELEASE);
                 trigger_osd_toast(st, 45u);
             } else if (!st->fn_used_dial && in_lv && mode == ZFLUT_SHORTCUT_FN_DIAL) {
-                __atomic_fetch_add(&zf_sync()->pending_slot_delta, 1, __ATOMIC_ACQ_REL);
-                st->hits_shortcut_lut = st->hits_shortcut_lut + 1u;
+                /* Short Fn press opens Live-View Tuning HUD (Option B: LUT + Strength + 7 Tuning sliders) */
+                st->hud_last_frame = st->hits_lv_calls;
+                __atomic_store_n(&st->live_hud_open, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
             }
             st->fn_held_lv = 0u;
             st->fn_used_dial = 0u;
@@ -4946,12 +5252,20 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
         *(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA == 0u) {
         if (mode == ZFLUT_SHORTCUT_FN_DIAL) {
             if (press0 & 0x4000u) {
-                st->fn_held_lv = 1u;
-                st->fn_used_dial = 0u;
-                st->fn_hold_frames = 0u;
-                __atomic_store_n(&zf_sync()->ab_compare_held, 0u, __ATOMIC_RELEASE);
-                st->ab_compare_held = 0u;
-                st->raw_masked_btn0 |= 0x4000u;
+                if (st->live_hud_open != 0u) {
+                    st->live_hud_open = 0u;
+                    st->fn_held_lv = 0u;
+                    st->fn_used_dial = 0u;
+                    st->fn_hold_frames = 0u;
+                    st->raw_masked_btn0 |= 0x4000u;
+                } else {
+                    st->fn_held_lv = 1u;
+                    st->fn_used_dial = 0u;
+                    st->fn_hold_frames = 0u;
+                    __atomic_store_n(&zf_sync()->ab_compare_held, 0u, __ATOMIC_RELEASE);
+                    st->ab_compare_held = 0u;
+                    st->raw_masked_btn0 |= 0x4000u;
+                }
             }
             if ((cur0 & 0x4000u) && st->fn_held_lv) {
                 if (main_dial != 0) {
@@ -4959,7 +5273,7 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
                     st->fn_used_dial = 1u;
                     __atomic_store_n(&zf_sync()->ab_compare_held, 0u, __ATOMIC_RELEASE);
                     st->ab_compare_held = 0u;
-                    __atomic_fetch_add(&zf_sync()->pending_slot_delta, step, __ATOMIC_ACQ_REL);
+                    queue_edit(st, EDIT_SLOT, step);
                     st->hits_shortcut_lut = st->hits_shortcut_lut + 1u;
                     *(int32_t *)(dst + 0x10u) = 0;
                 }
@@ -4968,7 +5282,7 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
                     st->fn_used_dial = 1u;
                     __atomic_store_n(&zf_sync()->ab_compare_held, 0u, __ATOMIC_RELEASE);
                     st->ab_compare_held = 0u;
-                    __atomic_fetch_add(&zf_sync()->pending_strength_delta, step, __ATOMIC_ACQ_REL);
+                    queue_edit(st, EDIT_STRENGTH, step);
                     st->hits_shortcut_strength = st->hits_shortcut_strength + 1u;
                     *(int32_t *)(dst + 0x14u) = 0;
                 }
@@ -4976,14 +5290,46 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
         } else if (mode == ZFLUT_SHORTCUT_REC) {
             if (press1 & 0x2000u) {
                 st->raw_masked_btn1 |= 0x2000u;
-                __atomic_fetch_add(&zf_sync()->pending_slot_delta, 1, __ATOMIC_ACQ_REL);
+                queue_edit(st, EDIT_SLOT, 1);
                 st->hits_shortcut_lut = st->hits_shortcut_lut + 1u;
             }
         } else if (mode == ZFLUT_SHORTCUT_AEL) {
             if (press0 & 0x2000u) {
                 st->raw_masked_btn0 |= 0x2000u;
-                __atomic_fetch_add(&zf_sync()->pending_slot_delta, 1, __ATOMIC_ACQ_REL);
+                queue_edit(st, EDIT_SLOT, 1);
                 st->hits_shortcut_lut = st->hits_shortcut_lut + 1u;
+            }
+        }
+    }
+
+    if (st->live_hud_open != 0u) {
+        if (press0 & ZF_BTN0_HUD_SWALLOW) {
+            st->raw_masked_btn0 |= (press0 & ZF_BTN0_HUD_SWALLOW);
+        }
+        if (press0 & ZF_BTN0_OK) {
+            st->live_hud_open = 0u;
+        } else if (press0 & ZF_BTN0_UP) {
+            uint32_t row = st->live_hud_row;
+            st->live_hud_row = (row == 0u) ? 8u : (row - 1u);
+            st->hud_last_frame = st->hits_lv_calls;
+            __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
+        } else if (press0 & ZF_BTN0_DOWN) {
+            uint32_t row = st->live_hud_row;
+            st->live_hud_row = (row >= 8u) ? 0u : (row + 1u);
+            st->hud_last_frame = st->hits_lv_calls;
+            __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
+        } else if (press0 & (ZF_BTN0_LEFT | ZF_BTN0_RIGHT)) {
+            int32_t step = (press0 & ZF_BTN0_RIGHT) ? 1 : -1;
+            uint32_t r = st->live_hud_row;
+            st->hud_last_frame = st->hits_lv_calls;
+            if (r == 0u) {
+                queue_edit(st, EDIT_SLOT, step);
+                st->hits_shortcut_lut = st->hits_shortcut_lut + 1u;
+            } else if (r == 1u) {
+                queue_edit(st, EDIT_STRENGTH, step * 10);
+                st->hits_shortcut_strength = st->hits_shortcut_strength + 1u;
+            } else if (r <= 8u) {
+                queue_edit(st, (r - 2u) * 5u, step);
             }
         }
     }
@@ -5254,11 +5600,11 @@ static int dedup_try_claim(ZfPluginState *st, uint32_t epoch, uint64_t y_pa, uin
         if (__atomic_load_n(&st->fx_dedup_pa_v845[i],      __ATOMIC_ACQUIRE) == y_pa &&
             __atomic_load_n(&st->fx_dedup_wh_v845[i],      __ATOMIC_ACQUIRE) == wh &&
             __atomic_load_n(&st->fx_dedup_lut_cfg_v845[i], __ATOMIC_ACQUIRE) == lut_cfg) {
-            uint32_t f_post = __atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE);
+            uint32_t f_post = __atomic_load_n(&zf_fx_dedup()->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE);
             if (f_post == 0xffffffffu) {
                 uint64_t w_t0 = read_cntvct_el0();
                 (void)__atomic_fetch_add(&sy->dedup_wait_hits, 1u, __ATOMIC_RELAXED);
-                while (__atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
+                while (__atomic_load_n(&zf_fx_dedup()->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
                        (read_cntvct_el0() - w_t0) < w_cap) {
                     __asm__ volatile("yield" ::: "memory");
                 }
@@ -5495,17 +5841,16 @@ void zf_lut_lv_tick(void)
     zf_lut_ensure_defaults();
     st->hits_lv_calls = st->hits_lv_calls + 1u;
 
-    /* Deferred one-shot boot config/.cube load on ISP LV_S2 task (non-blocking trylock, P1-2!). */
-    if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE) == 0u) {
-        if (try_lock_loader(st)) {
-            if (__atomic_load_n(&st->cfg_loaded, __ATOMIC_ACQUIRE) == 0u) {
-                load_config_on_boot_locked(st);
-            }
-            unlock_loader(st);
+    schedule_controls(st);
+
+    /* V8.8.7: Live-View Tuning HUD idle auto-close (~15 s) & live text formatting */
+    if (st->live_hud_open != 0u) {
+        if (st->hits_lv_calls - st->hud_last_frame >= 900u) {
+            st->live_hud_open = 0u;
+        } else {
+            format_live_hud_text(st);
         }
     }
-
-    apply_pending_controls(st);
 
     /* Debounced SD config & MIPU cache flush: paused during shutter quiet window & blocked in READONLY mode */
     {
@@ -5519,21 +5864,11 @@ void zf_lut_lv_tick(void)
             uint32_t d = __atomic_load_n(&st->cfg_save_delay, __ATOMIC_RELAXED);
             if (d > 0u) {
                 __atomic_store_n(&st->cfg_save_delay, d - 1u, __ATOMIC_RELAXED);
-            } else if (try_lock_loader(st)) {
-                if (st->cfg_dirty) {
-                    save_config_locked(st);
-                }
-                unlock_loader(st);
             }
         } else if (__atomic_load_n(&st->cache_dirty, __ATOMIC_ACQUIRE)) {
             uint32_t cd = __atomic_load_n(&st->cache_save_delay, __ATOMIC_RELAXED);
             if (cd > 0u) {
                 __atomic_store_n(&st->cache_save_delay, cd - 1u, __ATOMIC_RELAXED);
-            } else if (try_lock_loader(st)) {
-                if (st->cache_dirty) {
-                    save_mipu_cache_locked(st);
-                }
-                unlock_loader(st);
             }
         }
     }
@@ -5644,6 +5979,7 @@ int zf_plugin_init(ZfStubState *stub)
         return -1;
     }
     zero_u32((uint32_t *)zf_sync(), (uint32_t)(sizeof(ZfPluginSync) / 4u));
+    zero_u32((uint32_t *)zf_fx_dedup(), (uint32_t)(sizeof(ZfFxDedup) / 4u));
     upgrade_plugin_text_cacheable(stub, st);
 
 #ifdef ZFLUT_INIT_TRACE
@@ -5657,7 +5993,7 @@ int zf_plugin_init(ZfStubState *stub)
     zf_lut_ensure_defaults();
     trace_step("STEP=1_DEFAULTS\n");
 
-    lock_loader(st);
+    if (!try_lock_loader(st)) return -1;
     load_config_on_boot_locked(st);
     unlock_loader(st);
     trace_step("STEP=2_CFG\n");
@@ -5764,7 +6100,7 @@ int zf_plugin_init(ZfStubState *stub)
         zf_lut_attach_native_menu();
     }
 
-    /* Defer ZFLUT.CFG / .cube SD card load to the first zf_lut_lv_tick() so
+    /* Defer ZFLUT.CFG / .cube SD card load to the first queued job so
      * zf_stub_on_lv_set_plane(plane_id == 1) never stalls between Y and UV commits. */
 
     /* Export plugin diagnostic state & register all V7.0 runtime callbacks into stub */

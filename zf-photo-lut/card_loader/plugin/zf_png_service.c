@@ -2,7 +2,7 @@
 /* Z52 Style-1 LiveView HUD Picture Control '[PC] LUT' PNG Icon Replacement (Nikon Zf C3.01).
  * Hooks callers 0x40335C3C / 0x40335DC4 -> bl 0x40338A1C (preserving zf-mods icons).
  * Matches Zf ROM tables 0x429E8168 (solid, 170x u16) & 0x429E82BC (outline, 170x u16).
- * Pure-RO (.data = 0, .bss = 0); all atomic state lives in WBWA 0x0A02817800. */
+ * Pure-RO (.data = 0, .bss = 0); exclusive guards live in ZfPluginSync. */
 #include "zf_png_service.h"
 #include "zf_isp_mipu.h"
 #include "zf_plugin_state.h"
@@ -87,34 +87,34 @@ static const uint8_t k_pc_lut_outline[579] = {
 static volatile ZfPngServiceState *png_ensure_init(void)
 {
     volatile ZfPngServiceState *st = zf_png_service_state();
-    if (__atomic_load_n(&st->magic, __ATOMIC_ACQUIRE) == ZF_PNG_SERVICE_MAGIC &&
+    if (__atomic_load_n(&zf_sync()->png_magic, __ATOMIC_ACQUIRE) == ZF_PNG_SERVICE_MAGIC &&
         st->version == ZF_PNG_SERVICE_VERSION) {
         return st;
     }
     uint32_t expected = 0u;
-    if (__atomic_compare_exchange_n(&st->magic, &expected, 1u, 0,
+    if (__atomic_compare_exchange_n(&zf_sync()->png_magic, &expected, 1u, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         uint32_t i;
         for (i = 0u; i < ZF_PNG_MAX_ACTIVE_CALLS; ++i) {
-            st->slots[i].in_use     = PNG_SLOT_FREE;
+            zf_sync()->png_slot[i]     = PNG_SLOT_FREE;
             st->slots[i].icon_id    = -1;
             st->slots[i].variant    = 0u;
             __atomic_store_n(&st->slots[i].call_token, 0ull, __ATOMIC_RELAXED);
             st->slots[i].idx_va     = 0ull;
             st->slots[i].out_va     = 0ull;
         }
-        st->before_calls   = 0u;
-        st->after_calls    = 0u;
-        st->matched_calls  = 0u;
-        st->paired_after   = 0u;
-        st->replaced_calls = 0u;
-        st->passthru_after = 0u;
-        st->overflow_skips = 0u;
-        st->invalid_before = 0u;
-        st->active_count   = 0u;
-        st->max_depth_seen = 0u;
+        zf_sync()->png_before_calls   = 0u;
+        zf_sync()->png_after_calls    = 0u;
+        zf_sync()->png_matched_calls  = 0u;
+        zf_sync()->png_paired_after   = 0u;
+        zf_sync()->png_replaced_calls = 0u;
+        zf_sync()->png_passthru_after = 0u;
+        zf_sync()->png_overflow_skips = 0u;
+        zf_sync()->png_invalid_before = 0u;
+        zf_sync()->png_active_count   = 0u;
+        zf_sync()->png_max_depth_seen = 0u;
         st->version        = ZF_PNG_SERVICE_VERSION;
-        __atomic_store_n(&st->magic, ZF_PNG_SERVICE_MAGIC, __ATOMIC_RELEASE);
+        __atomic_store_n(&zf_sync()->png_magic, ZF_PNG_SERVICE_MAGIC, __ATOMIC_RELEASE);
         return st;
     }
     return (volatile ZfPngServiceState *)0;
@@ -174,16 +174,16 @@ static int png_match_pc_icon(int32_t icon_id, uint32_t *variant_out)
 static void png_release_stale_token(volatile ZfPngServiceState *st, uint64_t token)
 {
     uint32_t i;
-    if (__atomic_load_n(&st->active_count, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&zf_sync()->png_active_count, __ATOMIC_ACQUIRE) == 0u) return;
     for (i = 0u; i < ZF_PNG_MAX_ACTIVE_CALLS; ++i) {
         volatile ZfPngCallSlot *s = &st->slots[i];
-        if (__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) == PNG_SLOT_READY &&
+        if (__atomic_load_n(&zf_sync()->png_slot[i], __ATOMIC_ACQUIRE) == PNG_SLOT_READY &&
             __atomic_load_n(&s->call_token, __ATOMIC_RELAXED) == token) {
             uint32_t exp = PNG_SLOT_READY;
-            if (__atomic_compare_exchange_n(&s->in_use, &exp, PNG_SLOT_LOCKED, 0,
+            if (__atomic_compare_exchange_n(&zf_sync()->png_slot[i], &exp, PNG_SLOT_LOCKED, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 if (__atomic_load_n(&s->call_token, __ATOMIC_RELAXED) != token) {
-                    __atomic_store_n(&s->in_use, PNG_SLOT_READY, __ATOMIC_RELEASE);
+                    __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_READY, __ATOMIC_RELEASE);
                     continue;
                 }
                 s->icon_id = -1;
@@ -191,8 +191,8 @@ static void png_release_stale_token(volatile ZfPngServiceState *st, uint64_t tok
                 __atomic_store_n(&s->call_token, 0ull, __ATOMIC_RELAXED);
                 s->idx_va = 0ull;
                 s->out_va = 0ull;
-                __atomic_sub_fetch(&st->active_count, 1u, __ATOMIC_RELAXED);
-                __atomic_store_n(&s->in_use, PNG_SLOT_FREE, __ATOMIC_RELEASE);
+                __atomic_sub_fetch(&zf_sync()->png_active_count, 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_FREE, __ATOMIC_RELEASE);
             }
         }
     }
@@ -206,10 +206,10 @@ void zf_png_service_before(uint64_t *regs)
     uint32_t variant = 0u, i;
 
     if (!st) return;
-    __atomic_fetch_add(&st->before_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&zf_sync()->png_before_calls, 1u, __ATOMIC_RELAXED);
     if (!regs || regs[0] == 0ull || regs[1] == 0ull) {
         if (regs) png_release_stale_token(st, (uint64_t)(uintptr_t)regs);
-        __atomic_fetch_add(&st->invalid_before, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&zf_sync()->png_invalid_before, 1u, __ATOMIC_RELAXED);
         return;
     }
 
@@ -222,24 +222,24 @@ void zf_png_service_before(uint64_t *regs)
         png_release_stale_token(st, token);
         return;
     }
-    __atomic_fetch_add(&st->matched_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&zf_sync()->png_matched_calls, 1u, __ATOMIC_RELAXED);
 
     for (i = 0u; i < ZF_PNG_MAX_ACTIVE_CALLS; ++i) {
         volatile ZfPngCallSlot *s = &st->slots[i];
-        if (__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) == PNG_SLOT_READY &&
+        if (__atomic_load_n(&zf_sync()->png_slot[i], __ATOMIC_ACQUIRE) == PNG_SLOT_READY &&
             __atomic_load_n(&s->call_token, __ATOMIC_RELAXED) == token) {
             uint32_t exp = PNG_SLOT_READY;
-            if (__atomic_compare_exchange_n(&s->in_use, &exp, PNG_SLOT_LOCKED, 0,
+            if (__atomic_compare_exchange_n(&zf_sync()->png_slot[i], &exp, PNG_SLOT_LOCKED, 0,
                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 if (__atomic_load_n(&s->call_token, __ATOMIC_RELAXED) != token) {
-                    __atomic_store_n(&s->in_use, PNG_SLOT_READY, __ATOMIC_RELEASE);
+                    __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_READY, __ATOMIC_RELEASE);
                     continue;
                 }
                 s->icon_id = idx;
                 s->variant = variant;
                 s->idx_va  = idx_va;
                 s->out_va  = out_va;
-                __atomic_store_n(&s->in_use, PNG_SLOT_READY, __ATOMIC_RELEASE);
+                __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_READY, __ATOMIC_RELEASE);
                 return;
             }
         }
@@ -248,7 +248,7 @@ void zf_png_service_before(uint64_t *regs)
     for (i = 0u; i < ZF_PNG_MAX_ACTIVE_CALLS; ++i) {
         volatile ZfPngCallSlot *s = &st->slots[i];
         uint32_t exp = PNG_SLOT_FREE;
-        if (__atomic_compare_exchange_n(&s->in_use, &exp, PNG_SLOT_LOCKED, 0,
+        if (__atomic_compare_exchange_n(&zf_sync()->png_slot[i], &exp, PNG_SLOT_LOCKED, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             uint32_t depth, prev;
             s->icon_id = idx;
@@ -256,19 +256,19 @@ void zf_png_service_before(uint64_t *regs)
             __atomic_store_n(&s->call_token, token, __ATOMIC_RELAXED);
             s->idx_va  = idx_va;
             s->out_va  = out_va;
-            depth = __atomic_add_fetch(&st->active_count, 1u, __ATOMIC_RELAXED);
-            prev = __atomic_load_n(&st->max_depth_seen, __ATOMIC_RELAXED);
+            depth = __atomic_add_fetch(&zf_sync()->png_active_count, 1u, __ATOMIC_RELAXED);
+            prev = __atomic_load_n(&zf_sync()->png_max_depth_seen, __ATOMIC_RELAXED);
             while (depth > prev) {
-                if (__atomic_compare_exchange_n(&st->max_depth_seen, &prev, depth, 1,
+                if (__atomic_compare_exchange_n(&zf_sync()->png_max_depth_seen, &prev, depth, 1,
                                                 __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
                     break;
                 }
             }
-            __atomic_store_n(&s->in_use, PNG_SLOT_READY, __ATOMIC_RELEASE);
+            __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_READY, __ATOMIC_RELEASE);
             return;
         }
     }
-    __atomic_fetch_add(&st->overflow_skips, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&zf_sync()->png_overflow_skips, 1u, __ATOMIC_RELAXED);
 }
 
 void zf_png_service_after(uint64_t *regs)
@@ -279,9 +279,9 @@ void zf_png_service_after(uint64_t *regs)
     int found = 0;
 
     if (!st) return;
-    __atomic_fetch_add(&st->after_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&zf_sync()->png_after_calls, 1u, __ATOMIC_RELAXED);
     if (!regs) {
-        __atomic_fetch_add(&st->passthru_after, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&zf_sync()->png_passthru_after, 1u, __ATOMIC_RELAXED);
         return;
     }
 
@@ -289,14 +289,14 @@ void zf_png_service_after(uint64_t *regs)
     for (i = 0u; i < ZF_PNG_MAX_ACTIVE_CALLS; ++i) {
         volatile ZfPngCallSlot *s = &st->slots[i];
         uint32_t exp = PNG_SLOT_READY;
-        if (__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) != PNG_SLOT_READY) continue;
+        if (__atomic_load_n(&zf_sync()->png_slot[i], __ATOMIC_ACQUIRE) != PNG_SLOT_READY) continue;
         if (__atomic_load_n(&s->call_token, __ATOMIC_RELAXED) != token) continue;
-        if (!__atomic_compare_exchange_n(&s->in_use, &exp, PNG_SLOT_LOCKED, 0,
+        if (!__atomic_compare_exchange_n(&zf_sync()->png_slot[i], &exp, PNG_SLOT_LOCKED, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             continue;
         }
         if (__atomic_load_n(&s->call_token, __ATOMIC_RELAXED) != token) {
-            __atomic_store_n(&s->in_use, PNG_SLOT_READY, __ATOMIC_RELEASE);
+            __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_READY, __ATOMIC_RELEASE);
             continue;
         }
         variant    = s->variant;
@@ -307,18 +307,18 @@ void zf_png_service_after(uint64_t *regs)
         __atomic_store_n(&s->call_token, 0ull, __ATOMIC_RELAXED);
         s->idx_va  = 0ull;
         s->out_va  = 0ull;
-        __atomic_sub_fetch(&st->active_count, 1u, __ATOMIC_RELAXED);
-        __atomic_store_n(&s->in_use, PNG_SLOT_FREE, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&zf_sync()->png_active_count, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&zf_sync()->png_slot[i], PNG_SLOT_FREE, __ATOMIC_RELEASE);
         found = 1;
         break;
     }
 
     if (!found || out_va == 0ull) {
-        __atomic_fetch_add(&st->passthru_after, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&zf_sync()->png_passthru_after, 1u, __ATOMIC_RELAXED);
         return;
     }
 
-    __atomic_fetch_add(&st->paired_after, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&zf_sync()->png_paired_after, 1u, __ATOMIC_RELAXED);
 
     /* Always bypass Nikon's decoded-PNG cache for PC icons so toggling LUT/AB updates instantly */
     if (idx_va != 0ull) {
@@ -342,7 +342,7 @@ void zf_png_service_after(uint64_t *regs)
             *(volatile uint16_t *)(uintptr_t)(out_va + 0x00u) = ZF_PNG_ASSET_FLAGS_GRAY8;
             *(volatile uint32_t *)(uintptr_t)(out_va + 0x04u) = sz;
             *(volatile uint64_t *)(uintptr_t)(out_va + 0x10u) = (uint64_t)(uintptr_t)png;
-            __atomic_fetch_add(&st->replaced_calls, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&zf_sync()->png_replaced_calls, 1u, __ATOMIC_RELAXED);
         }
     }
 }

@@ -6,7 +6,7 @@
  *   - LV metadata: lv_obj + 0xAA8, recipe +0x3B0, curve_ptr +0x4D0
  *   - LV photo/video gate: lv_obj + 0x10 (<5 Photo LV, >=5 Video/Log LV)
  *   - DISP VA state: 0x0A02F76370 (0/1=LV, 2=Menu, 3=Playback)
- *   - All mutable state + LL/SC guards live in proven-cacheable WBWA 0x0A02816800. */
+ *   - MIPU data at 0x0A02816800, exclusive guards in ZfPluginSync. */
 #include "zf_isp_mipu.h"
 #include "zf_plugin_state.h"
 #include "zf_png_service.h"
@@ -306,13 +306,13 @@ static void __attribute__((noinline)) mipu_eof_irq_try_flush(uint32_t ch)
     uint64_t out_s2, hw_obj, chan, live_hw_obj;
     uint32_t use_sh;
 
-    if (__atomic_load_n(&st->irq_flush_armed, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_load_n(&zf_sync()->irq_flush_armed, __ATOMIC_ACQUIRE) == 0u) {
         return;
     }
     if (st->irq_flush_ch != ch) {
         return;
     }
-    if (__atomic_exchange_n(&st->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) == 0u) {
+    if (__atomic_exchange_n(&zf_sync()->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) == 0u) {
         return;
     }
     out_s2 = st->irq_flush_out_s2;
@@ -384,7 +384,7 @@ static uint32_t __attribute__((noinline)) zf_lv_upload_stage_hook(void *frame_pk
 
     st->lv_upload_hook_hits = st->lv_upload_hook_hits + 1u;
 
-    if (__atomic_load_n(&st->lv_pending_flush_valid, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_load_n(&zf_sync()->lv_pending_flush_valid, __ATOMIC_ACQUIRE) == 0u) {
         return ((orig_fn)(uintptr_t)ZF_MIPU_LV_UPLOAD_STAGE_VA)(frame_pkt);
     }
 
@@ -400,7 +400,7 @@ static uint32_t __attribute__((noinline)) zf_lv_upload_stage_hook(void *frame_pk
         return ((orig_fn)(uintptr_t)ZF_MIPU_LV_UPLOAD_STAGE_VA)(frame_pkt);
     }
 
-    if (__atomic_exchange_n(&st->lv_pending_flush_valid, 0u, __ATOMIC_ACQ_REL) == 0u) {
+    if (__atomic_exchange_n(&zf_sync()->lv_pending_flush_valid, 0u, __ATOMIC_ACQ_REL) == 0u) {
         return ((orig_fn)(uintptr_t)ZF_MIPU_LV_UPLOAD_STAGE_VA)(frame_pkt);
     }
 
@@ -447,13 +447,13 @@ static uint32_t __attribute__((noinline)) zf_lv_upload_stage_hook(void *frame_pk
         st->irq_flush_chan   = chan;
         st->irq_flush_ch     = ch;
         __asm__ volatile("dmb ishst" ::: "memory");
-        __atomic_store_n(&st->irq_flush_armed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&zf_sync()->irq_flush_armed, 1u, __ATOMIC_RELEASE);
 
         /* Non-blocking poll (timeout=0, does not clear flag). */
         already_set = ((twai_fn)(uintptr_t)ZF_MIPU_LV_TWAI_FLG_VA)(
             (void *)(uintptr_t)ZF_MIPU_LV_SYNC_FLG_VA, wait_bit, &flg_out, 0u);
         if (already_set != 0u) {
-            if (__atomic_exchange_n(&st->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            if (__atomic_exchange_n(&zf_sync()->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
                 mipu_lv_flush_static_hw_tables_ch(st, ch, out_s2);
                 st->lv_pre_flush_count = st->lv_pre_flush_count + 1u;
             }
@@ -462,7 +462,7 @@ static uint32_t __attribute__((noinline)) zf_lv_upload_stage_hook(void *frame_pk
 
     rc = ((orig_fn)(uintptr_t)ZF_MIPU_LV_UPLOAD_STAGE_VA)(frame_pkt);
 
-    if (!irq_ok || __atomic_exchange_n(&st->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+    if (!irq_ok || __atomic_exchange_n(&zf_sync()->irq_flush_armed, 0u, __ATOMIC_ACQ_REL) != 0u) {
         if (*(const volatile uint8_t *)(uintptr_t)(pkt_va + 4ull) == 0u) {
             mipu_lv_flush_static_hw_tables_ch(st, ch, out_s2);
             st->lv_fallback_flush_count = st->lv_fallback_flush_count + 1u;
@@ -1138,7 +1138,7 @@ static void stage0_swap_in(volatile ZfMipuRam *st, uint64_t *regs, uint64_t reci
 
     if (use_lv_meta) {
         uint32_t exp = 0u;
-        if (__atomic_compare_exchange_n(&st->lv_s0_in_use, &exp, 1u, 0,
+        if (__atomic_compare_exchange_n(&zf_sync()->lv_s0_in_use, &exp, 1u, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
             dst = (volatile uint8_t *)(uintptr_t)recipe_va;
             copy_vol_to_vol(st->lv_s0_saved_recipe, dst, ZF_PC_RECIPE_SIZE);
@@ -1147,7 +1147,7 @@ static void stage0_swap_in(volatile ZfMipuRam *st, uint64_t *regs, uint64_t reci
             *(volatile uint32_t *)(uintptr_t)(recipe_va + ZF_PC_RECIPE_CURVE_GEN_OFF) = 0u;
             st->lv_s0_target_va = recipe_va;
             __asm__ volatile("dmb ishst" ::: "memory");
-            __atomic_store_n(&st->lv_s0_in_use, 2u, __ATOMIC_RELEASE);
+            __atomic_store_n(&zf_sync()->lv_s0_in_use, 2u, __ATOMIC_RELEASE);
             regs[4] = recipe_va;
             regs[5] = 2ull;
             *ok_p = 1u;
@@ -1156,7 +1156,7 @@ static void stage0_swap_in(volatile ZfMipuRam *st, uint64_t *regs, uint64_t reci
             return;
         }
         if (exp == 2u && st->lv_s0_target_va == recipe_va) {
-            if (__atomic_compare_exchange_n(&st->lv_s0_in_use, &exp, 3u, 0,
+            if (__atomic_compare_exchange_n(&zf_sync()->lv_s0_in_use, &exp, 3u, 0,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 regs[4] = recipe_va;
                 regs[5] = 2ull;
@@ -1173,7 +1173,7 @@ static void stage0_swap_in(volatile ZfMipuRam *st, uint64_t *regs, uint64_t reci
 
     if (is_fe) {
         ZfPluginState *ps = zf_lut_state();
-        if (__atomic_exchange_n(&st->still_fe_s0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_exchange_n(&zf_sync()->still_fe_s0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
             *ok_p = 0u;
             st->npc_bypass_count = st->npc_bypass_count + 1u;
             return;
@@ -1190,7 +1190,7 @@ static void stage0_swap_in(volatile ZfMipuRam *st, uint64_t *regs, uint64_t reci
         return;
     }
 
-    if (__atomic_exchange_n(&st->still_s0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    if (__atomic_exchange_n(&zf_sync()->still_s0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u) {
         *ok_p = 0u;
         st->npc_bypass_count = st->npc_bypass_count + 1u;
         return;
@@ -1210,20 +1210,20 @@ static void stage0_restore(volatile ZfMipuRam *st, uint64_t *regs)
 {
     if (regs[4] == 0ull || regs[5] == 0ull) return;
     if (regs[5] == 2ull) {
-        uint32_t cur = __atomic_load_n(&st->lv_s0_in_use, __ATOMIC_ACQUIRE);
+        uint32_t cur = __atomic_load_n(&zf_sync()->lv_s0_in_use, __ATOMIC_ACQUIRE);
         while (cur >= 2u) {
             if (cur >= 3u) {
-                if (__atomic_compare_exchange_n(&st->lv_s0_in_use, &cur, cur - 1u, 0,
+                if (__atomic_compare_exchange_n(&zf_sync()->lv_s0_in_use, &cur, cur - 1u, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     break;
                 }
             } else {
-                if (__atomic_compare_exchange_n(&st->lv_s0_in_use, &cur, 1u, 0,
+                if (__atomic_compare_exchange_n(&zf_sync()->lv_s0_in_use, &cur, 1u, 0,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
                     copy_vol_to_vol((volatile uint8_t *)(uintptr_t)regs[4],
                                     st->lv_s0_saved_recipe, ZF_PC_RECIPE_SIZE);
                     __asm__ volatile("dmb ishst" ::: "memory");
-                    __atomic_store_n(&st->lv_s0_in_use, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&zf_sync()->lv_s0_in_use, 0u, __ATOMIC_RELEASE);
                     break;
                 }
             }
@@ -1235,14 +1235,14 @@ static void stage0_restore(volatile ZfMipuRam *st, uint64_t *regs)
     if (regs[5] == 3ull) {
         copy_vol_to_vol((volatile uint8_t *)(uintptr_t)regs[4],
                         zf_lut_state()->still_fe_s0_saved_recipe, ZF_PC_RECIPE_SIZE);
-        __atomic_store_n(&st->still_fe_s0_in_use, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&zf_sync()->still_fe_s0_in_use, 0u, __ATOMIC_RELEASE);
         regs[4] = 0ull;
         regs[5] = 0ull;
         return;
     }
     copy_vol_to_vol((volatile uint8_t *)(uintptr_t)regs[4],
                     st->still_s0_saved_recipe, ZF_PC_RECIPE_SIZE);
-    __atomic_store_n(&st->still_s0_in_use, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&zf_sync()->still_s0_in_use, 0u, __ATOMIC_RELEASE);
     regs[4] = 0ull;
     regs[5] = 0ull;
 }
@@ -1328,16 +1328,16 @@ static void curve_s2_before(volatile ZfMipuRam *st, uint64_t *regs, int pipe_kin
     if (curve_ptr_va != 0ull && (curve_ptr_va & 7ull) == 0ull) {
         if (is_lv_curve) {
             uint32_t exp = 0u;
-            if (__atomic_compare_exchange_n(&st->lv_curve_in_use, &exp, 1u, 0,
+            if (__atomic_compare_exchange_n(&zf_sync()->lv_curve_in_use, &exp, 1u, 0,
                                             __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
                 st->lv_saved_curve_ptr = *(volatile const uint64_t *)(uintptr_t)curve_ptr_va;
                 st->lv_curve_target_va = curve_ptr_va;
                 *(volatile uint64_t *)(uintptr_t)curve_ptr_va = 0ull;
                 __asm__ volatile("dmb ishst" ::: "memory");
-                __atomic_store_n(&st->lv_curve_in_use, 2u, __ATOMIC_RELEASE);
+                __atomic_store_n(&zf_sync()->lv_curve_in_use, 2u, __ATOMIC_RELEASE);
                 regs[4] = curve_ptr_va | 1ull;
             } else if (exp == 2u && st->lv_curve_target_va == curve_ptr_va) {
-                if (__atomic_compare_exchange_n(&st->lv_curve_in_use, &exp, 3u, 0,
+                if (__atomic_compare_exchange_n(&zf_sync()->lv_curve_in_use, &exp, 3u, 0,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                     regs[4] = curve_ptr_va | 1ull;
                 }
@@ -1387,19 +1387,19 @@ static void curve_s2_after(volatile ZfMipuRam *st, uint64_t *regs)
     }
     if ((regs[4] & 1ull) != 0ull) {
         uint64_t cva = regs[4] & ~1ull;
-        uint32_t cur = __atomic_load_n(&st->lv_curve_in_use, __ATOMIC_ACQUIRE);
+        uint32_t cur = __atomic_load_n(&zf_sync()->lv_curve_in_use, __ATOMIC_ACQUIRE);
         while (cur >= 2u) {
             if (cur >= 3u) {
-                if (__atomic_compare_exchange_n(&st->lv_curve_in_use, &cur, cur - 1u, 0,
+                if (__atomic_compare_exchange_n(&zf_sync()->lv_curve_in_use, &cur, cur - 1u, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     break;
                 }
             } else {
-                if (__atomic_compare_exchange_n(&st->lv_curve_in_use, &cur, 1u, 0,
+                if (__atomic_compare_exchange_n(&zf_sync()->lv_curve_in_use, &cur, 1u, 0,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
                     *(volatile uint64_t *)(uintptr_t)cva = st->lv_saved_curve_ptr;
                     __asm__ volatile("dmb ishst" ::: "memory");
-                    __atomic_store_n(&st->lv_curve_in_use, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&zf_sync()->lv_curve_in_use, 0u, __ATOMIC_RELEASE);
                     break;
                 }
             }
@@ -1434,7 +1434,7 @@ void zf_mipu_on_before(uint32_t slot, uint64_t *regs)
         if (__atomic_load_n(&st->hooks_armed, __ATOMIC_ACQUIRE) == 0u) {
             return;
         }
-        (void)__atomic_fetch_add(&st->slot_entered[slot], 1u, __ATOMIC_ACQ_REL);
+        (void)__atomic_fetch_add(&zf_sync()->slot_entered[slot], 1u, __ATOMIC_ACQ_REL);
         st->slot_hits[slot] = st->slot_hits[slot] + 1u;
     }
     switch (slot) {
@@ -1627,9 +1627,9 @@ void zf_mipu_on_after(uint32_t slot, uint64_t *regs)
         if (__atomic_load_n(&st->hooks_armed, __ATOMIC_ACQUIRE) == 0u) {
             return;
         }
-        cur = __atomic_load_n(&st->slot_entered[slot], __ATOMIC_ACQUIRE);
+        cur = __atomic_load_n(&zf_sync()->slot_entered[slot], __ATOMIC_ACQUIRE);
         while (cur > 0u) {
-            if (__atomic_compare_exchange_n(&st->slot_entered[slot], &cur, (uint8_t)(cur - 1u),
+            if (__atomic_compare_exchange_n(&zf_sync()->slot_entered[slot], &cur, (uint8_t)(cur - 1u),
                                             0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 break;
             }
@@ -1683,7 +1683,7 @@ void zf_mipu_on_after(uint32_t slot, uint64_t *regs)
                     st->lv_pending_flush_out_s2 = regs[6];
                     st->lv_pending_flush_seq    = st->lv_s2_cur_seq;
                     __asm__ volatile("dmb ishst" ::: "memory");
-                    __atomic_store_n(&st->lv_pending_flush_valid, 1u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&zf_sync()->lv_pending_flush_valid, 1u, __ATOMIC_RELEASE);
                 } else {
                     mipu_lv_flush_static_hw_tables(st, regs[6]);
                 }

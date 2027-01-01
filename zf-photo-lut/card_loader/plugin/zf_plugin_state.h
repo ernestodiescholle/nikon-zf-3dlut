@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "z8_lut_control.h"
 #include "zf_card_abi.h"
+#include "zf_png_service.h"
 
 #define ZFLUT_MAGIC           0x5A464C33u /* "ZFL3" */
 #define ZFLUT_VERSION         6u          /* V6 Card-Loaded Plugin */
@@ -46,6 +47,17 @@ static inline uint32_t zf_pack_lut_cfg(uint32_t gen, uint32_t strength_pct, uint
 #define ZFLUT_SHORTCUT_REC     2u
 #define ZFLUT_SHORTCUT_AEL     3u
 #define ZFLUT_SHORTCUT_COUNT   4u
+
+/* Verified Zf C3.01 raw 52B MCU packet btn0 (cur0) masks from stock EG 0x429d6254/0x429d6294 */
+#define ZF_BTN0_RIGHT          0x00000080u /* 0x02af */
+#define ZF_BTN0_LEFT           0x00000040u /* 0x02ae */
+#define ZF_BTN0_UP             0x00000020u /* 0x02ac */
+#define ZF_BTN0_DOWN           0x00000010u /* 0x02ad */
+#define ZF_BTN0_DIAG           0x0000000Fu /* 4 diagonals */
+#define ZF_BTN0_FN             0x00004000u /* 0x02dc */
+#define ZF_BTN0_OK             0x00008000u /* 0x02b4 */
+#define ZF_BTN0_SW1            0xA8000000u /* shutter half-press */
+#define ZF_BTN0_HUD_SWALLOW    0x000080FFu /* all 8 D-pad bits + OK */
 
 #define ZFLUT_FLAG_AUTOLOAD_CARD (1u << 0)
 #define ZFLUT_FLAG_TRY_B_FIRST   (1u << 1)
@@ -560,6 +572,15 @@ typedef struct {
     uint16_t          tuning_row_utf16[9][32];
     uint16_t          tuning_sum_utf16[16];
     char              last_saved_cfg_v886[384];
+
+    /* V8.8.7: Live-View Tuning HUD state (Option B: LUT + Strength + 7 Look Tuning sliders) */
+    volatile uint32_t live_hud_open;
+    volatile uint32_t live_hud_row;        /* 0=LUT, 1=Strength, 2..8=Look Tuning 0..6 */
+    volatile uint32_t live_hud_gen;
+    volatile uint32_t hud_last_frame;
+    volatile uint32_t hud_cleanup_ticks;
+    volatile uint64_t edit_ticks, fit_end_ticks, hud_fit_preview;
+    char              live_hud_text[48];
 } ZfPluginState;
 
 _Static_assert(__builtin_offsetof(ZfPluginState, slots) == 0x260u, "slots offset mismatch");
@@ -614,8 +635,17 @@ typedef struct {
     volatile uint32_t still_sc_busy[2];
     volatile uint32_t lut_dedup_cfg[ZFLUT_DEDUP_V845_SLOTS];
     volatile uint32_t lut_dedup_post_fp[ZFLUT_DEDUP_V845_SLOTS];
-    volatile uint32_t fx_dedup_cfg[ZFLUT_DEDUP_V845_SLOTS];
-    volatile uint32_t fx_dedup_post_fp[ZFLUT_DEDUP_V845_SLOTS];
+    /* R3: all exclusive accesses, including legacy ISP/OSD/PNG guards,
+     * share this 512-byte WBWA block. Keep downstream offsets stable. */
+    volatile uint32_t lv_s0_in_use, still_s0_in_use, still_fe_s0_in_use;
+    volatile uint32_t lv_curve_in_use, irq_flush_armed, lv_pending_flush_valid;
+    volatile uint8_t slot_entered[9], reserved_slot[3];
+    volatile uint32_t badge_busy, pipe_busy, fx_frame_seq;
+    volatile uint32_t png_magic, png_before_calls, png_after_calls, png_matched_calls;
+    volatile uint32_t png_paired_after, png_replaced_calls, png_passthru_after;
+    volatile uint32_t png_overflow_skips, png_invalid_before, png_active_count, png_max_depth_seen;
+    volatile uint32_t png_slot[8];
+    volatile uint32_t control_job;
 
     /* V8.4.6: Real-time Still deadline timestamps, fast-grain counter & atomic leak-seed lock */
     volatile uint64_t still_job_t0[2];       /* [0]=Full-Res >=2000, [1]=Sub-Res <2000 */
@@ -638,6 +668,10 @@ typedef struct {
     volatile uint32_t shutter_inh_want;
     volatile uint32_t shutter_inh_applied;
     volatile uint32_t shutter_inh_dirty;
+
+    /* One WBWA transaction claims all controls. No RMW in plugin DRAM. */
+    volatile uint32_t hud_dirty;
+    volatile uint64_t edits;
 } ZfPluginSync;
 
 _Static_assert(sizeof(ZfPluginSync) <= 512u, "ZfPluginSync exceeds 512B WBWA cave");
@@ -645,6 +679,18 @@ _Static_assert(sizeof(ZfPluginSync) <= 512u, "ZfPluginSync exceeds 512B WBWA cav
 static inline ZfPluginSync *zf_sync(void)
 {
     return (ZfPluginSync *)(uintptr_t)ZF_PLUGIN_SYNC_VA;
+}
+
+/* Only plain load/store metadata occupies the unused tail of the PNG WBWA slot. */
+typedef struct {
+    volatile uint32_t fx_dedup_cfg[ZFLUT_DEDUP_V845_SLOTS];
+    volatile uint32_t fx_dedup_post_fp[ZFLUT_DEDUP_V845_SLOTS];
+} ZfFxDedup;
+_Static_assert(sizeof(ZfPngServiceState) + sizeof(ZfFxDedup) <= ZF_PNG_SERVICE_RAM_SIZE, "PNG tail overflow");
+_Static_assert(ZF_PNG_MAX_ACTIVE_CALLS == 8u, "PNG guard count");
+static inline ZfFxDedup *zf_fx_dedup(void)
+{
+    return (ZfFxDedup *)(uintptr_t)(ZF_PNG_SERVICE_RAM_VA + sizeof(ZfPngServiceState));
 }
 
 /* Plugin internal exports */
@@ -676,6 +722,7 @@ void zf_lut_mark_rcp_dirty(void);
 void zf_lut_tuning_cycle_row(uint32_t row_idx);
 void zf_lut_tuning_reset_all(void);
 void zf_lut_tuning_format_all(void);
+int  zf_lut_get_live_hud_info(uint32_t *out_gen, char *out_text, uint32_t out_cap);
 int32_t zf_lut_export_diag_log(void);
 void zf_lut_ensure_defaults(void);
 void zf_lut_refresh_summary(void);
