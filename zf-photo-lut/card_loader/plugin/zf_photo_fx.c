@@ -2062,7 +2062,8 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
     }
 
     disp = fx_disp_state();
-    if (fx_shoot_mode() == 1u || disp == 3u || (disp == 2u && !fx_recent_still_capture())) return;
+    if (fx_shoot_mode() == 1u) return;
+    if ((disp == 2u || disp == 3u) && fx_ui_page_id_lockfree() != 5u && !fx_recent_still_capture()) return;
     if (fx_is_hsfc_active()) {
         st->hsfc_bypasses = st->hsfc_bypasses + 1u;
         return;
@@ -2194,7 +2195,9 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
             frame_t0 = now_fx;
         }
         prev_t0 = __atomic_load_n(&sy->still_job_t0[part], __ATOMIC_ACQUIRE);
-        if (prev_t0 == 0ull || now_fx < prev_t0 || (now_fx - prev_t0) > 60000000ull) {
+        if ((__atomic_load_n(&ps->lv_mode, __ATOMIC_ACQUIRE) == ZFLUT_MODE_DUAL_HW &&
+             __atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) == 0u) ||
+            prev_t0 == 0ull || now_fx < prev_t0 || (now_fx - prev_t0) > 60000000ull) {
             __atomic_store_n(&sy->still_job_t0[part], now_fx, __ATOMIC_RELEASE);
         }
 
