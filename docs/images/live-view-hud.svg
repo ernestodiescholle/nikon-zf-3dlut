@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="280" viewBox="0 0 1000 280">
+  <title>Live-View Tuning HUD examples</title>
+  <rect width="1000" height="280" rx="12" fill="#10151b"/>
+  <g font-family="monospace" font-size="21" font-weight="bold" fill="#fff" text-anchor="middle">
+    <g transform="translate(24 21)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">1/9 LUT 14: &lt; 14 MOODY KINO &gt;</text>
+    </g>
+    <g transform="translate(510 21)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">2/9 STRENGTH: &lt; 100% &gt;</text>
+    </g>
+    <g transform="translate(24 85)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">3/9 HIGHLIGHT: &lt; 0 &gt;</text>
+    </g>
+    <g transform="translate(510 85)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">4/9 SHADOW: &lt; 0 &gt;</text>
+    </g>
+    <g transform="translate(24 149)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">5/9 COLOUR: &lt; 0 &gt;</text>
+    </g>
+    <g transform="translate(510 149)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">6/9 CHROME: &lt; OFF &gt;</text>
+    </g>
+    <g transform="translate(24 213)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">7/9 CHR BLUE: &lt; OFF &gt;</text>
+    </g>
+    <g transform="translate(510 213)">
+      <rect width="466" height="46" fill="#302f26" stroke="#ffdf41" stroke-width="3"/>
+      <text x="233" y="30">8/9 WB R/B: &lt; 0 &gt;</text>
+    </g>
+  </g>
+</svg>

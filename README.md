@@ -18,10 +18,24 @@
 
 | Branch | Base | Contents |
 | --- | --- | --- |
-| **`main`** *(this page)* | Upstream **`v8.8.6-r5`** + PR #1 + PR #2 | Unified hardware-verified build: upstream `v8.8.6-r5` (6-tier shutter guard, Auto Bracketing lock, interlocks) **plus** all PR #1 fixes (Zoom-Grain, Light-Leak stripe, macOS/Linux build support), Fujifilm-style **`Look Tuning`** + per-LUT **`.rcp`** recipes (`v8.8.6-fujitune` merged), this English `README.md`, `README_ZH.md`, and [LOOK_TUNING_AND_STOCK_C301_GUIDE.md](zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md). |
+| **`main`** *(this page)* | Upstream **`v8.8.6-r5`** + PR #1 + PR #2 | **V8.8.7-R4** adds the Live-View Tuning HUD (field testing) to the hardware-tested base of upstream `v8.8.6-r5` (6-tier shutter guard, Auto Bracketing lock, interlocks) **plus** all PR #1 fixes (Zoom-Grain, Light-Leak stripe, macOS/Linux build support), Fujifilm-style **`Look Tuning`** + per-LUT **`.rcp`** recipes (`v8.8.6-fujitune` merged), this English `README.md`, `README_ZH.md`, and [LOOK_TUNING_AND_STOCK_C301_GUIDE.md](zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md). |
 | **[`v8.8.6-fujitune`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/v8.8.6-fujitune)** | Upstream `v8.8.6-r5` | Source branch merged into `main` containing the `v8.8.6-r5` port of PR #1 fixes + PR #2 Look Tuning & `.rcp` recipes. |
 | **[`fix/stock-c301-menu-grain-leak-macos`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/fix/stock-c301-menu-grain-leak-macos)** | Upstream `v8.4.9` | **PR #1:** Stock C 3.01 menu slot fix (`0x69e..0x6a2`), LV focus-zoom Film Grain fix, Light Leak vertical-stripe fix, and macOS/Linux toolchain support (`resolve_tool()`). |
 | **[`feat/look-tuning-and-rcp-recipes`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/feat/look-tuning-and-rcp-recipes)** | Upstream `v8.4.9` + PR #1 | **PR #2:** Everything in PR #1 **plus** the Fujifilm-style **`Look Tuning`** submenu and per-LUT **`.rcp`** complete recipes (`ZFLUT-V8.5.0-FJT`). |
+
+---
+
+## V8.8.7 — Interactive Live-View Tuning HUD
+
+Tap **Fn** in Live View to open the yellow bar near the bottom of the display. Use **▲ / ▼** to select a control from `1/9 LUT` through `9/9 WB G/M`. Press **◄ / ►** to change its value and preview the result.
+
+![Eight examples of the yellow HUD bar, from LUT selection and strength to red/blue white balance](docs/images/live-view-hud.svg)
+
+*Illustration based on eight Nikon Zf display photos. The camera shows one row at a time.*
+
+Press **OK**, tap **Fn** again or half-press the shutter to close the bar. The plugin saves edits to the LUT’s `.rcp` recipe in the background when writes are enabled. Hold **Fn** for an A/B comparison or use **Fn + dial** for direct shortcuts.
+
+**R4 is still in field testing.** The [V8.8.6 source snapshot](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/4dceeabe48782348d7be4129aea7865d5897ce4c) remains the stable fallback.
 
 ---
 
@@ -54,7 +68,7 @@ Captured directly from a Nikon Zf running Stock C 3.01 (`Ver.03.01.00`):
 - **Fujifilm-style `Look Tuning` + Per-LUT `.rcp` Recipes *(included on `main` & PR #2)*:** 9 inline-cycle controls baked once in pure integer Q12 math (**0 ms per-frame / per-photo runtime overhead**).
 
 > [!WARNING]
-> **Stability tip:** On `main` (`v8.8.6-r5`), automatic interlocks and 6-tier shutter guardrails are active — see [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md). On older V8.4.9 / V8.5.0 builds, stacking `3D LUT` + Mist + Film Grain + Light Leak + Date Stamp all at once can hit Nikon's internal hardware JPEG semaphore timeout and freeze the camera; stick to **`3D LUT` solo or at most 1 extra Photo FX**.
+> **Stability tip:** On `main`, automatic interlocks and 6-tier shutter guardrails are active — see [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md). On older V8.4.9 / V8.5.0 builds, stacking `3D LUT` + Mist + Film Grain + Light Leak + Date Stamp all at once can hit Nikon's internal hardware JPEG semaphore timeout and freeze the camera; stick to **`3D LUT` solo or at most 1 extra Photo FX**.
 
 ---
 
@@ -86,13 +100,13 @@ Verify the manifest shows **exactly 14 modified EG units** (`31, 43, 45, 51, 66,
 
 ### Step 3 — Compile `ZFLUT.BIN` from Source
 
-**To build the unified `main` branch (`v8.8.6-r5` + fixes + `Look Tuning` + `.rcp`):**
+**To build V8.8.7-R4 from `main`:**
 
 ```bash
 export ZF_AARCH64_GCC_BIN="/path/to/xpack-aarch64-none-elf-gcc-15.2.1-1.1/bin"
 python3 zf-photo-lut/card_loader/tools/build_plugin.py \
-  --abi-version 3 --plugin-version 886 --tag ZFLUT-V8.8.6-FJT \
-  --out build_out/ZFLUT_V886_FUJITUNE.BIN
+  --abi-version 3 --plugin-version 887 --tag ZFLUT-V8.8.7-LH4 \
+  --out build_out/ZFLUT_V887_LIVEHUD_R4.BIN
 ```
 
 *(For the standalone V8.5.0 PR #2 branch, checkout `feat/look-tuning-and-rcp-recipes` and pass `--plugin-version 850 --tag ZFLUT-V8.5.0-FJT`.)*
@@ -152,7 +166,7 @@ WB_GM=0
 
 - In `Per LUT` mode (`RECIPE_MODE=1`), switching LUTs auto-loads `<slot>.rcp`; tweaking Tuning, Strength, or FX auto-saves it (when `READONLY=0`).
 - In `Global` mode (`RECIPE_MODE=0`), the 7 tuning sliders persist in `LUT/ZFLUT.CFG` (`TUNING=h/s/c/ch/cb/rb/gm`).
-- Default `Fn` shortcut (`SHORTCUT=1`): short-press `Fn` = next LUT, `Fn + Main Dial` = switch LUT, `Fn + Front Dial` = ±25% strength, hold `Fn` = A/B original comparison.
+- Default `Fn` shortcut (`SHORTCUT=1`): short-press `Fn` = open or close the tuning HUD, `Fn + Main Dial` = switch LUT, `Fn + Front Dial` = ±25% strength, hold `Fn` = A/B original comparison.
 
 ---
 
