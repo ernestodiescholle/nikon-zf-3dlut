@@ -352,6 +352,17 @@ static inline uint32_t fx_effective_lv_leak_tier(uint32_t leak_mode)
         ? ZF_PHOTO_FX_LEAK_BASE_TIER(leak_mode) : 0u;
 }
 
+/* Preview only. Leave recipe and still capture on the selected mode.
+ * Both submission and held-frame selection must use the same policy. */
+static uint32_t fx_lv_preview_mist(volatile const ZfPhotoFxState *st)
+{
+    uint32_t mode = st->mist_mode;
+    if (mode >= ZF_PHOTO_FX_MIST_BLACK_20 && mode <= ZF_PHOTO_FX_MIST_BLACK_50 &&
+        __atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE))
+        return ZF_PHOTO_FX_MIST_OFF;
+    return mode;
+}
+
 static inline int fx_lv_any_active(volatile const ZfPhotoFxState *st)
 {
     /* V8.4.9: Hold LV passthrough until boot ZFLUT.CFG + .cube + 17^3 LV3D load completes atomically! */
@@ -359,7 +370,7 @@ static inline int fx_lv_any_active(volatile const ZfPhotoFxState *st)
         return 0;
     }
     /* V8.4.2 + V8.7.1: LiveView engages CPU for Mist/HDF, DUAL_HW-only LV Light Leak, or Mode 1 3D-LV. */
-    return (st->mist_mode != ZF_PHOTO_FX_MIST_OFF ||
+    return (fx_lv_preview_mist(st) != ZF_PHOTO_FX_MIST_OFF ||
             fx_effective_lv_leak_tier(st->leak_mode) != 0u ||
             fx_lv3d_active_now()) ? 1 : 0;
 }
@@ -1430,7 +1441,7 @@ static int fx_pick_lv_shadow_slot(volatile ZfPhotoFxState *st,
 static inline void fx_lv_disp_redirect_only(
     volatile ZfPhotoFxState *st, uint64_t desc, uint64_t *disp_regs, FxLvGeom *g)
 {
-    uint32_t lv_mist = st->mist_mode;
+    uint32_t lv_mist = fx_lv_preview_mist(st);
     uint32_t lv_leak = fx_effective_lv_leak_tier(st->leak_mode);
     int use_fx = (lv_mist != ZF_PHOTO_FX_MIST_OFF || lv_leak != 0u) ? 1 : 0;
     int want_lut3d = fx_lv3d_active_now();
@@ -1502,7 +1513,7 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
                   uint64_t *disp_regs, FxLvGeom *g)
 {
     int task_submit = (!disp_regs);
-    uint32_t lv_mist = st->mist_mode, lv_grain = 0u;
+    uint32_t lv_mist = fx_lv_preview_mist(st), lv_grain = 0u;
     uint32_t lv_leak = fx_effective_lv_leak_tier(st->leak_mode);
     uint32_t lv_leak_seed = (lv_leak != 0u) ? fx_get_or_init_lv_leak_seed(st) : 0u;
     int is_bw_lv = (*(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) ? 1 : 0;
