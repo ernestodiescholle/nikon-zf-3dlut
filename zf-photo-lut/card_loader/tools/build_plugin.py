@@ -167,7 +167,9 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
         "acquire_writer",
         "z8_ctl_read_begin",
         "z8_ctl_read_end",
-        "lock_loader",
+        "queue_edit",
+        "format_live_hud_text",
+        "schedule_controls",
         "try_lock_loader",
         "zf_lut_ensure_defaults",
         "zf_lut_sync_pc_exclusivity",
@@ -238,6 +240,7 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
     }
     fp_insns = 0
     simd_insns = 0
+    exclusive_insns = 0
     cur_fn = ""
     for line in dis.splitlines():
         m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
@@ -253,11 +256,15 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
             if not in_fp_fn:
                 raise RuntimeError(f"Unexpected SIMD/NEON instruction in {cur_fn}: {line}")
             simd_insns += 1
-        elif re.search(r"\b(ldxr|stxr|ldaxr|stlxr|ldxp|stxp)\b", line):
+        elif re.search(r"\b((?:lda?|stl?)xr[bh]?|(?:lda?|stl?)xp)\b", line):
+            exclusive_insns += 1
             if cur_fn not in llsc_allow:
                 raise RuntimeError(
-                    f"Disallowed LL/SC exclusive instruction in {cur_fn} (must only target cacheable zf_sync/ZfMipuRam/WBWA slots!): {line}"
+                    f"Disallowed LL/SC exclusive instruction in {cur_fn} (must only target WBWA ZfPluginSync!): {line}"
                 )
+
+        elif re.search(r"\b(?:cas(?:p)?|swp|(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin))(?:al|a|l)?[bh]?\b", line):
+            raise RuntimeError(f"Unexpected LSE atomic on Armv8.0 in {cur_fn}: {line}")
 
     entry_off = syms["zf_plugin_init"]
     exec_bytes = syms["__plugin_exec_end"]
@@ -333,6 +340,7 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
         "fp_insns_in_fitter": fp_insns,
         "simd_insns_in_fitter_or_tramp": simd_insns,
         "fp_simd_outside_fitter": 0,
+        "exclusive_insns": exclusive_insns,
         "undefined_symbols": 0,
     }
     out_bin.with_suffix(".manifest.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
