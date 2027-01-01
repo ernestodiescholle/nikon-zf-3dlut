@@ -118,6 +118,13 @@ def resolve_xpack_bin() -> Path:
     raise FileNotFoundError("Could not locate aarch64-none-elf-gcc")
 
 
+def resolve_tool(xpack_bin: Path, name: str) -> str:
+    unix_path = xpack_bin / name
+    if unix_path.is_file():
+        return str(unix_path)
+    return str(xpack_bin / f"{name}.exe")
+
+
 def va_to_off(va: int) -> int:
     return va - CODE_BASE if va < 0xA0000000 else va - DATA_DELTA
 
@@ -147,11 +154,11 @@ def run_tool(cmd: list[str], cwd: Path) -> str:
 
 def compile_stub() -> dict:
     xpack_bin = resolve_xpack_bin()
-    gcc = str(xpack_bin / "aarch64-none-elf-gcc.exe")
-    ld = str(xpack_bin / "aarch64-none-elf-ld.exe")
-    objcopy = str(xpack_bin / "aarch64-none-elf-objcopy.exe")
-    objdump = str(xpack_bin / "aarch64-none-elf-objdump.exe")
-    nm = str(xpack_bin / "aarch64-none-elf-nm.exe")
+    gcc = resolve_tool(xpack_bin, "aarch64-none-elf-gcc")
+    ld = resolve_tool(xpack_bin, "aarch64-none-elf-ld")
+    objcopy = resolve_tool(xpack_bin, "aarch64-none-elf-objcopy")
+    objdump = resolve_tool(xpack_bin, "aarch64-none-elf-objdump")
+    nm = resolve_tool(xpack_bin, "aarch64-none-elf-nm")
 
     BUILD.mkdir(parents=True, exist_ok=True)
     cflags = [

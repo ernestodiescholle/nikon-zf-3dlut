@@ -37,6 +37,13 @@ def resolve_xpack_bin() -> Path:
         "Could not locate aarch64-none-elf-gcc. Set ZF_AARCH64_GCC_BIN, place xPack GCC under toolchain/, or add it to PATH."
     )
 
+def resolve_tool(xpack_bin: Path, name: str) -> str:
+    unix_path = xpack_bin / name
+    if unix_path.is_file():
+        return str(unix_path)
+    return str(xpack_bin / f"{name}.exe")
+
+
 R_AARCH64_RELATIVE = 1027
 
 
@@ -84,10 +91,10 @@ def parse_elf64_rela_dyn(elf_bytes: bytes) -> tuple[list[tuple[int, int]], dict[
 
 def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version: int = 2, extra_cflags: list[str] | None = None) -> dict:
     xpack_bin = resolve_xpack_bin()
-    gcc = str(xpack_bin / "aarch64-none-elf-gcc.exe")
-    ld = str(xpack_bin / "aarch64-none-elf-ld.exe")
-    objdump = str(xpack_bin / "aarch64-none-elf-objdump.exe")
-    nm = str(xpack_bin / "aarch64-none-elf-nm.exe")
+    gcc = resolve_tool(xpack_bin, "aarch64-none-elf-gcc")
+    ld = resolve_tool(xpack_bin, "aarch64-none-elf-ld")
+    objdump = resolve_tool(xpack_bin, "aarch64-none-elf-objdump")
+    nm = resolve_tool(xpack_bin, "aarch64-none-elf-nm")
 
     BUILD.mkdir(parents=True, exist_ok=True)
     cflags = [
