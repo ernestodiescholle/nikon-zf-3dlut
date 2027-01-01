@@ -18,7 +18,8 @@
 
 | Branch | Base | Contents |
 | --- | --- | --- |
-| **`main`** *(this page)* | Upstream **`v8.8.6-r5`** | Synced with latest upstream `v8.8.6-r5` (6-tier shutter guard, Auto Bracketing lock, interlock docs) + this English `README.md`, original `README_ZH.md`, and [LOOK_TUNING_AND_STOCK_C301_GUIDE.md](zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md). |
+| **`main`** *(this page)* | Upstream **`v8.8.6-r5`** + PR #1 + PR #2 | Unified hardware-verified build: upstream `v8.8.6-r5` (6-tier shutter guard, Auto Bracketing lock, interlocks) **plus** all PR #1 fixes (Zoom-Grain, Light-Leak stripe, macOS/Linux build support), Fujifilm-style **`Look Tuning`** + per-LUT **`.rcp`** recipes (`v8.8.6-fujitune` merged), this English `README.md`, `README_ZH.md`, and [LOOK_TUNING_AND_STOCK_C301_GUIDE.md](zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md). |
+| **[`v8.8.6-fujitune`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/v8.8.6-fujitune)** | Upstream `v8.8.6-r5` | Source branch merged into `main` containing the `v8.8.6-r5` port of PR #1 fixes + PR #2 Look Tuning & `.rcp` recipes. |
 | **[`fix/stock-c301-menu-grain-leak-macos`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/fix/stock-c301-menu-grain-leak-macos)** | Upstream `v8.4.9` | **PR #1:** Stock C 3.01 menu slot fix (`0x69e..0x6a2`), LV focus-zoom Film Grain fix, Light Leak vertical-stripe fix, and macOS/Linux toolchain support (`resolve_tool()`). |
 | **[`feat/look-tuning-and-rcp-recipes`](https://github.com/ernestodiescholle/nikon-zf-3dlut/tree/feat/look-tuning-and-rcp-recipes)** | Upstream `v8.4.9` + PR #1 | **PR #2:** Everything in PR #1 **plus** the Fujifilm-style **`Look Tuning`** submenu and per-LUT **`.rcp`** complete recipes (`ZFLUT-V8.5.0-FJT`). |
 
@@ -37,10 +38,10 @@
   - `1` — **3D-LV + 3D Still *(recommended)*:** Real-time `17³` NEON LiveView + true `33³` Still JPEG
   - `2` — **Still 3D LUT Only:** Zero LiveView overhead, true `33³` Still JPEG
 - **Film & Optical FX:** Mist/HDF, Film Grain (still), Random Light Leak, and Date Stamp (see upstream `v8.8.6-r5` feature interlocks in [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md) and [CHANGELOG_V8.md](zf-photo-lut/docs/CHANGELOG_V8.md)).
-- **Fujifilm-style `Look Tuning` + Per-LUT `.rcp` Recipes *(on branch `feat/look-tuning-and-rcp-recipes` / PR #2)*:** 9 inline-cycle controls baked once in pure integer Q12 math (**0 ms per-frame / per-photo runtime overhead**).
+- **Fujifilm-style `Look Tuning` + Per-LUT `.rcp` Recipes *(included on `main` & PR #2)*:** 9 inline-cycle controls baked once in pure integer Q12 math (**0 ms per-frame / per-photo runtime overhead**).
 
 > [!WARNING]
-> **Stability tip:** On V8.4.9 / V8.5.0 builds, stacking `3D LUT` + Mist + Film Grain + Light Leak + Date Stamp all at once can hit Nikon's internal hardware JPEG semaphore timeout and freeze the camera. Stick to **`3D LUT` solo or at most 1 extra Photo FX**. On `v8.8.6-r5` (`main`), check [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md) for automatic interlocks and shutter guardrails.
+> **Stability tip:** On `main` (`v8.8.6-r5`), automatic interlocks and 6-tier shutter guardrails are active — see [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md). On older V8.4.9 / V8.5.0 builds, stacking `3D LUT` + Mist + Film Grain + Light Leak + Date Stamp all at once can hit Nikon's internal hardware JPEG semaphore timeout and freeze the camera; stick to **`3D LUT` solo or at most 1 extra Photo FX**.
 
 ---
 
@@ -72,24 +73,16 @@ Verify the manifest shows **exactly 14 modified EG units** (`31, 43, 45, 51, 66,
 
 ### Step 3 — Compile `ZFLUT.BIN` from Source
 
-**To build `v8.8.6-r5` (`main`):**
+**To build the unified `main` branch (`v8.8.6-r5` + fixes + `Look Tuning` + `.rcp`):**
 
 ```bash
 export ZF_AARCH64_GCC_BIN="/path/to/xpack-aarch64-none-elf-gcc-15.2.1-1.1/bin"
 python3 zf-photo-lut/card_loader/tools/build_plugin.py \
-  --abi-version 3 --plugin-version 886 --tag ZFLUT-V8.8.6-FILM \
-  --out build_out/ZFLUT_V886.BIN
+  --abi-version 3 --plugin-version 886 --tag ZFLUT-V8.8.6-FJT \
+  --out build_out/ZFLUT_V886_FUJITUNE.BIN
 ```
 
-**To build `V8.5.0` with `Look Tuning` + `.rcp` recipes (`feat/look-tuning-and-rcp-recipes`):**
-
-```bash
-git checkout feat/look-tuning-and-rcp-recipes
-export ZF_AARCH64_GCC_BIN="/path/to/xpack-aarch64-none-elf-gcc-15.2.1-1.1/bin"
-python3 zf-photo-lut/card_loader/tools/build_plugin.py \
-  --abi-version 3 --plugin-version 850 --tag ZFLUT-V8.5.0-FJT \
-  --out build_out/ZFLUT_V850_FUJITUNE.BIN
-```
+*(For the standalone V8.5.0 PR #2 branch, checkout `feat/look-tuning-and-rcp-recipes` and pass `--plugin-version 850 --tag ZFLUT-V8.5.0-FJT`.)*
 
 **Windows PowerShell:** replace `export VAR=...` with `$env:ZF_AARCH64_GCC_BIN = "C:\path\to\...\bin"` and run the same `python zf-photo-lut\card_loader\tools\build_plugin.py ...` command.
 
@@ -110,7 +103,7 @@ Required compiler gates in the JSON output:
 
 ---
 
-## 4. `Look Tuning` & `.rcp` Recipe Format (`feat/look-tuning-and-rcp-recipes`)
+## 4. `Look Tuning` & `.rcp` Recipe Format *(included on `main`)*
 
 Open **`PHOTO SHOOTING MENU` → `Look Tuning`** (directly under `3D LUT`). Press **`OK` / `Right`** to cycle values live without closing the submenu; press **`Left` / `MENU`** to go back.
 
