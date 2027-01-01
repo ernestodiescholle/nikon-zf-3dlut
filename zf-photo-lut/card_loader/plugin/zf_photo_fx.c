@@ -490,6 +490,20 @@ static uint32_t fx_resolve_shot_leak_seed(volatile ZfPhotoFxState *st, ZfPluginS
     return leak_seed;
 }
 
+static inline int fx_recent_still_capture(void)
+{
+    ZfPluginSync *sy = zf_sync();
+    uint32_t seq;
+    uint64_t now, ts;
+    if (__atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) != 0u) return 1;
+    seq = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
+    if (seq == 0u) return 0;
+    ts = __atomic_load_n(&zf_lut_state()->still_151_ticks[(seq - 1u) & 3u], __ATOMIC_ACQUIRE);
+    if (ts == 0ull) return 0;
+    now = fx_read_cntvct();
+    return (now >= ts && (now - ts) <= 144000000ull) ? 1 : 0; /* <= 6,000 ms */
+}
+
 /* V8.6.0: Unified single-pass fused Still entry (33^3/17^3 LUT + Mist/HDF + Leak + Grain2D Y+UV + Date) */
 int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
                              uint64_t y_pa, uint32_t w, uint32_t h,
@@ -497,7 +511,8 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
                              uint32_t r_start, uint32_t r_end,
                              uint32_t epoch, uint32_t lut_cfg,
                              const ZfStill33Lut *s33, uint32_t fast_8x2,
-                             uint64_t job_t0, uint32_t *out_post_fp)
+                             uint64_t job_t0, uint32_t pre_live_fp,
+                             uint32_t *out_post_fp)
 {
     volatile ZfPhotoFxState *st = zf_photo_fx_state();
     ZfPluginState *ps = zf_lut_state();
@@ -507,7 +522,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     ZfStillFusedScratch *fs = (ZfStillFusedScratch *)0;
     uint32_t mist_mode = 0u, grain_mode = 0u, leak_mode = 0u, date_mode = 0u;
     int want_fx = 0, claimed_fx_dedup = 0;
-    uint32_t fx_dedup_idx = 0u, part = (w >= 2000u) ? 0u : 1u;
+    uint32_t fx_dedup_idx = 0u, part = (w >= ZF_STILL_FULL_MIN_W) ? 0u : 1u;
     uint32_t base = part * ZFLUT_DEDUP_PART_SLOTS;
     uint32_t wh = (w << 16) | (h & 0xffffu);
     uint32_t fx_cfg = 0u, live_fp = 0u, post_fp = 0u;
@@ -522,7 +537,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     /* V8.6.5: Keep calm JPEG0 main .JPG (b_tier == 0 && !is_fast_sem) on True 33^3 s33;
      * switch JPEG1 (1,000 ms sem), rapid single-shot/burst (b_tier >= 1), and sub-res (<2000px)
      * to 19.5 KB L1D-resident 17^3 LUT so Cortex-A53 L2 never thrashes and JPEG1 finishes in ~260ms! */
-    if (s33 && (b_tier >= 1u || is_fast_sem || w < 2000u)) {
+    if (s33 && (b_tier >= 1u || is_fast_sem || w < ZF_STILL_FULL_MIN_W)) {
         const ZfLv3dLut *fast_lv = fx_lv3d_acquire_slot_ex(&lv3d_idx, (uint32_t *)0, 0);
         if (fast_lv && fast_lv->lut_cfg == lut_cfg) {
             lv3d = fast_lv;
@@ -540,10 +555,10 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
         }
     }
 
-    if (st->magic == ZF_PHOTO_FX_MAGIC && w > 320u && h > 240u &&
+    if (st->magic == ZF_PHOTO_FX_MAGIC && !(w <= 320u && h <= 240u) && w >= 64u && h >= 64u &&
         fx_shoot_mode() != 1u && !fx_is_hsfc_active()) {
         uint32_t disp = fx_disp_state();
-        if (disp != 2u && disp != 3u) {
+        if (disp != 3u && (disp != 2u || fx_recent_still_capture())) {
             mist_mode  = st->mist_mode;
             grain_mode = st->grain_mode;
             leak_mode  = st->leak_mode;
@@ -568,8 +583,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
         fx_cfg = ((mist_mode & 0xfu) | ((grain_mode & 0xfu) << 4) |
                   ((leak_mode & 0xfu) << 8) | ((date_mode & 0xfu) << 12)) ^
                  (__atomic_load_n(&sy->fx_cfg_gen, __ATOMIC_ACQUIRE) << 16);
-        live_fp = zf_still_sample_fp((uint64_t)(uintptr_t)y_ptr, (uint64_t)(uintptr_t)uv_ptr,
-                                     w, h, y_stride, uv_stride, 0, 1);
+        live_fp = pre_live_fp;
         for (i = base; i < base + ZFLUT_DEDUP_PART_SLOTS; ++i) {
             if (__atomic_load_n(&ps->fx_dedup_pa_v845[i], __ATOMIC_ACQUIRE) == y_pa &&
                 __atomic_load_n(&ps->fx_dedup_wh_v845[i], __ATOMIC_ACQUIRE) == wh &&
@@ -584,7 +598,7 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     }
 
     for (s_try = 0u; s_try < 2u; ++s_try) {
-        uint32_t cand = ((w < 2000u ? 1u : 0u) ^ s_try) & 1u;
+        uint32_t cand = ((w < ZF_STILL_FULL_MIN_W ? 1u : 0u) ^ s_try) & 1u;
         ZfStillFusedScratch *cand_fs = fx_get_still_fused_scratch(cand);
         if (cand_fs &&
             __atomic_exchange_n(&sy->still_sc_busy[cand], 1u, __ATOMIC_ACQUIRE) == 0u) {
@@ -639,12 +653,12 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
         ? fx_resolve_shot_leak_seed(st, sy, eff_ep, leak_mode) : 0u;
     sp.is_bw         = (*(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) ? 1u : 0u;
     sp.fast_grain    = (b_tier >= 1u || is_fast_sem) ? 1u : 0u;
-    if (want_fx && grain_mode != ZF_PHOTO_FX_GRAIN_OFF && sp.fast_grain != 0u && w >= 2000u) {
+    if (want_fx && grain_mode != ZF_PHOTO_FX_GRAIN_OFF && sp.fast_grain != 0u && w >= ZF_STILL_FULL_MIN_W) {
         (void)__atomic_fetch_add(&sy->burst_fast_grain_hits, 1u, __ATOMIC_RELAXED);
     }
     /* V8.6.5: Hard wall-clock deadline protecting JPEG1 1,000 ms (620ms full / 250ms sub) & JPEG0 3,000 ms (1600ms) */
     sp.deadline_tick = job_t0 + (is_fast_sem
-        ? ((w >= 2000u) ? 14880000ull : 6000000ull)
+        ? ((w >= ZF_STILL_FULL_MIN_W) ? 14880000ull : 6000000ull)
         : 38400000ull);
     sp.dt.year = 0u; sp.dt.month = 0u; sp.dt.day = 0u;
     sp.dt.hour = 0u; sp.dt.minute = 0u; sp.dt.second = 0u; sp.dt.valid = 0u;
@@ -667,27 +681,30 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
     post_fp = zf_still_sample_fp((uint64_t)(uintptr_t)y_ptr, (uint64_t)(uintptr_t)uv_ptr,
                                  w, h, y_stride, uv_stride, 0, 1);
     if (out_post_fp) *out_post_fp = post_fp;
-    if (s33 && w >= 2000u) ps->s33_still_hits = ps->s33_still_hits + 1u;
-    if (want_fx && w >= 2000u) ps->fused_still_hits = ps->fused_still_hits + 1u;
+    if (s33 && w >= ZF_STILL_FULL_MIN_W) ps->s33_still_hits = ps->s33_still_hits + 1u;
+    if (want_fx && w >= ZF_STILL_FULL_MIN_W) ps->fused_still_hits = ps->fused_still_hits + 1u;
 
     if (claimed_fx_dedup) {
-        if (w >= 2000u) {
+        if (w >= ZF_STILL_FULL_MIN_W) {
             uint64_t end_t = fx_read_cntvct();
             uint32_t fx_us = (uint32_t)((end_t - job_t0) / 24ull);
-            uint32_t cur_seq  = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
-            uint32_t cur_done = __atomic_load_n(&sy->still_fx_done, __ATOMIC_ACQUIRE);
             ps->still_fx_last_us = fx_us;
             if (fx_us > ps->still_fx_max_us) ps->still_fx_max_us = fx_us;
             __atomic_store_n(&sy->still_fx_done_ep, eff_ep, __ATOMIC_RELEASE);
-            while (cur_done < cur_seq) {
-                if (__atomic_compare_exchange_n(&sy->still_fx_done, &cur_done, cur_done + 1u,
-                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    break;
-                }
-            }
         }
         __atomic_store_n(&sy->fx_dedup_post_fp[fx_dedup_idx], post_fp, __ATOMIC_RELEASE);
         st->processed_frames = st->processed_frames + 1u;
+    }
+    if (w >= ZF_STILL_FULL_MIN_W) {
+        /* Advance still_fx_done even for pure 3D LUT shots (want_fx == 0) so burst counters stay aligned with still_151_seq. */
+        uint32_t cur_seq  = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
+        uint32_t cur_done = __atomic_load_n(&sy->still_fx_done, __ATOMIC_ACQUIRE);
+        while (cur_done < cur_seq) {
+            if (__atomic_compare_exchange_n(&sy->still_fx_done, &cur_done, cur_done + 1u,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
     }
     return 1;
 }
@@ -1379,15 +1396,15 @@ static inline void fx_lv_disp_redirect_only(
     int want_lut3d = fx_lv3d_active_now();
     volatile ZfLvPipeCache *cache = zf_lv_pipe_cache();
     uint64_t raw_y = 0ull, y_pa = 0ull, y_va = 0ull, y_bytes = 0ull, uv;
-    uint32_t base_idx, cur_gen, exp_cfg, exp_str, exp_cxy, exp_cwh, uy0, uv_y0, stry;
+    uint32_t base_idx, cur_gen, exp_cfg, exp_str, exp_cxy, exp_cwh, uy0, stry;
 
     if (!use_fx && !want_lut3d) return;
     if (fx_shoot_mode() == 1u || g->disp_state > 2u) return;
     if (!fx_validate_8bit_y(desc, g, &raw_y, &y_pa, &y_va, &y_bytes)) return;
     uv = *(const volatile uint64_t *)(uintptr_t)(desc + ZF_LV_DESC_UV_VA_OFF);
+    if (g->disp_state == 2u && !fx_lv_is_isp_queue_frame(raw_y, uv, g->fmt)) return;
 
     uy0      = (uint32_t)g->crop_y0;
-    uv_y0    = (g->fmt == ZF_LV_FMT_NV12_8BIT) ? (uy0 >> 1) : uy0;
     base_idx = __atomic_load_n(&st->held_idx, __ATOMIC_ACQUIRE) & 1u;
     cur_gen  = want_lut3d ? __atomic_load_n(&zf_sync()->lv3d_gen, __ATOMIC_ACQUIRE) : 0u;
     exp_cfg  = fx_lv_cfg_mode(lv_mist, lv_leak) ^ cur_gen;
@@ -1409,8 +1426,8 @@ static inline void fx_lv_disp_redirect_only(
             __asm__ volatile("dmb ishld" ::: "memory");
             if (huv != 0ull && g->fmt == hfmt && hcfg == exp_cfg &&
                 hstr == exp_str && hcxy == exp_cxy && hcwh == exp_cwh) {
-                uint64_t sh_y  = hy  - (uint64_t)(uint32_t)(g->ystride  * uy0);
-                uint64_t sh_uv = huv - (uint64_t)(uint32_t)(g->uvstride * uv_y0);
+                uint64_t sh_y  = hy;
+                uint64_t sh_uv = huv;
                 if (raw_y != sh_y || uv != sh_uv) {
                     uint32_t copy_u64 = (zf_mem_to_pa(desc, FX_LV_REQ_COPY_BYTES - 8u) != 0ull)
                         ? ((FX_LV_REQ_COPY_BYTES - 8u) / 8u)
@@ -1455,7 +1472,7 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
     int need_uv = (use_lut3d || (lv_leak != 0u && !is_bw_lv)) ? 1 : 0;
     volatile ZfLvPipeCache *cache = zf_lv_pipe_cache();
     uint64_t raw_y = 0ull, y_pa = 0ull, y_va = 0ull, y_bytes = 0ull;
-    uint64_t uv, old_y = 0ull, old_uv = 0ull, rows, uv_rows, uv_bytes, uv_pa;
+    uint64_t uv, old_y = 0ull, old_uv = 0ull, rows, uv_pa;
     uint64_t dst_y_nc = 0ull, dst_uv_nc = 0ull, dst_y_wbwa = 0ull, dst_uv_wbwa = 0ull;
     uint64_t t0, dt, cfg_key, prev_pop_tick = 0ull, now_pop_tick = 0ull;
     uint32_t uy0, fmt, ystride, uvstride, crop_x0, crop_w, crop_h, crop_xy, crop_wh, held_cwh;
@@ -1476,35 +1493,64 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
      *   immediately (~10 ms) so Slot 14 NEVER falls back to ungraded raw ISP frames!
      * - If held is valid while Still runs, keep last_pop_tick fresh (preventing false stream_gap
      *   held wipes!) and throttle LV to ~12.5 fps (1 grade / 80 ms -> Still gets ~87% CPU/DRAM). */
-    if (__atomic_load_n(&zf_sync()->still_in_flight, __ATOMIC_ACQUIRE) != 0u) {
-        int has_held = (st->held[0].y != 0ull || st->held[1].y != 0ull) ? 1 : 0;
-        uint64_t last_gt = __atomic_load_n(&st->last_lv_grade_tick, __ATOMIC_ACQUIRE);
+    {
+        uint32_t in_fl = __atomic_load_n(&zf_sync()->still_in_flight, __ATOMIC_ACQUIRE);
         uint32_t seq = __atomic_load_n(&zf_sync()->still_151_seq, __ATOMIC_ACQUIRE);
-        uint32_t done = __atomic_load_n(&zf_sync()->still_fx_done, __ATOMIC_ACQUIRE);
-        uint32_t queued = (seq > done) ? (seq - done) : 0u;
-        int light_lv = (!use_lut3d && lv_mist == ZF_PHOTO_FX_MIST_OFF) ? 1 : 0;
-        int heavy_still = (st->grain_mode != 0u &&
-                           __atomic_load_n(&zf_lut_state()->lv_mode, __ATOMIC_ACQUIRE) != ZFLUT_MODE_DUAL_HW) ? 1 : 0;
-        uint64_t min_gap = 0ull;
-        /* V8.7.2: RAW+JPEG single shots run JPEG0 (~607ms) + JPEG1 (~454ms) concurrently (full_fl==2)
-         * with huge margin under 3000ms/1000ms limits — do NOT clamp LV to 11fps on queued <= 1!
-         * Only throttle on genuine multi-shot queue backlog (queued >= 2 / >= 3). */
-        if (queued >= 3u) {
-            min_gap = heavy_still ? 1440000ull : 960000ull; /* 60ms / 40ms survival clamp */
-        } else if (queued >= 2u) {
-            if (light_lv) {
-                min_gap = 432000ull; /* 18ms (~30fps) */
-            } else {
-                min_gap = heavy_still ? 792000ull : 432000ull; /* 33ms / 18ms */
+        uint32_t post_151_win = 0u;
+        if (seq > 0u) {
+            uint64_t ts = __atomic_load_n(&zf_lut_state()->still_151_ticks[(seq - 1u) & 3u], __ATOMIC_ACQUIRE);
+            if (ts != 0ull && now_pop_tick >= ts && (now_pop_tick - ts) < 2880000ull) {
+                post_151_win = 1u; /* 120 ms immediately after full shutter press */
             }
         }
-        __atomic_store_n(&st->last_pop_tick, now_pop_tick, __ATOMIC_RELEASE);
-        if (min_gap != 0ull && has_held && last_gt != 0ull && now_pop_tick >= last_gt &&
-            (now_pop_tick - last_gt) < min_gap) {
-            if (cache->magic == ZF_LV_CACHE_MAGIC) {
-                cache->last_bypass_reason = cache->last_bypass_reason | 0x1000u;
+        if (in_fl != 0u || post_151_win != 0u) {
+            int has_held = (st->held[0].y != 0ull || st->held[1].y != 0ull) ? 1 : 0;
+            uint64_t last_gt = __atomic_load_n(&st->last_lv_grade_tick, __ATOMIC_ACQUIRE);
+            const ZfPluginState *ps_lv = zf_lut_state();
+            uint32_t fx_done = __atomic_load_n(&zf_sync()->still_fx_done, __ATOMIC_ACQUIRE);
+            uint32_t lut_done = __atomic_load_n(&zf_sync()->still_lut_done, __ATOMIC_ACQUIRE);
+            uint32_t lv_mode = __atomic_load_n(&ps_lv->lv_mode, __ATOMIC_ACQUIRE);
+            uint32_t eff_grain = (st->grain_mode != 0u && zf_photo_fx_native_grain_active() == 0u) ? st->grain_mode : 0u;
+            int still_3d = (!is_bw_lv && lv_mode != ZFLUT_MODE_DUAL_HW &&
+                            ps_lv->active_slot > 0u &&
+                            __atomic_load_n(&ps_lv->strength_pct, __ATOMIC_ACQUIRE) > 0u) ? 1 : 0;
+            uint32_t done;
+            if (!still_3d) {
+                done = fx_done;
+            } else if (st->mist_mode != 0u || eff_grain != 0u || st->leak_mode != 0u) {
+                done = (fx_done < lut_done) ? fx_done : lut_done;
+            } else {
+                done = lut_done;
             }
-            return 0;
+            uint32_t queued = (seq > done) ? (seq - done) : 0u;
+            int light_lv = (!use_lut3d && lv_mist == ZF_PHOTO_FX_MIST_OFF) ? 1 : 0;
+            int heavy_still = (eff_grain != 0u && still_3d) ? 1 : 0;
+            uint64_t min_gap = 0ull;
+            /* V8.8.3: Smooth 30fps full-shutter-only s14 LiveView yield (NEVER fires on idle LV or half-press AF):
+             * - queued >= 3: 60ms (heavy/LV3D+HDF) / 40ms survival clamp
+             * - queued == 2: 33ms (heavy/HDF) / 18ms
+             * - queued <= 1 (single shot): 26ms (lock-step 30fps @ 60Hz VSync) when LV3D+HDF or within 120ms post-151 window; else 18ms if !light_lv */
+            if (queued >= 3u) {
+                min_gap = (heavy_still || (use_lut3d && lv_mist != ZF_PHOTO_FX_MIST_OFF)) ? 1440000ull : 960000ull;
+            } else if (queued >= 2u) {
+                if (light_lv) {
+                    min_gap = 432000ull; /* 18ms (~30fps) */
+                } else {
+                    min_gap = (heavy_still || lv_mist != ZF_PHOTO_FX_MIST_OFF) ? 792000ull : 432000ull; /* 33ms / 18ms */
+                }
+            } else if ((use_lut3d && lv_mist != ZF_PHOTO_FX_MIST_OFF) || post_151_win != 0u) {
+                min_gap = 624000ull; /* 26ms lock-step 30fps during single-shot Silent Shutter capture/encode */
+            } else if (!light_lv) {
+                min_gap = 432000ull; /* 18ms */
+            }
+            __atomic_store_n(&st->last_pop_tick, now_pop_tick, __ATOMIC_RELEASE);
+            if (min_gap != 0ull && has_held && last_gt != 0ull && now_pop_tick >= last_gt &&
+                (now_pop_tick - last_gt) < min_gap) {
+                if (cache->magic == ZF_LV_CACHE_MAGIC) {
+                    cache->last_bypass_reason = cache->last_bypass_reason | 0x1000u;
+                }
+                return 0;
+            }
         }
     }
     if (fx_shoot_mode() == 1u || g->disp_state > 2u) {
@@ -1530,7 +1576,12 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
             if (cache->magic == ZF_LV_CACHE_MAGIC) {
                 cache->last_bypass_reason = cache->last_bypass_reason | 0x001u;
             }
-            fx_reset_pair(st);
+            /* Keep matching held[0..1] intact across transient Image Review / Playback transitions
+             * to eliminate 1-frame ungraded flashes on exit (Playback JPEGs remain blocked above). */
+            st->pending_desc = 0ull;
+            st->input_y = 0ull;
+            st->input_uv = 0ull;
+            st->last_lv_y_pa = 0ull;
             return 0;
         }
     }
@@ -1572,8 +1623,6 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
     origin   = crop_x0 | (uy0 << 16);
     end      = g->crop_x1 | (g->crop_y1 << 16);
     rows     = is_nv12 ? (g->crop_y1 + 1u) / 2u : g->crop_y1;
-    uv_rows  = is_nv12 ? (crop_h + 1u) / 2u : crop_h;
-    uv_bytes = uv_rows * uvstride;
     uv_pa    = zf_mem_to_pa(uv, rows * uvstride);
     uv_valid = (uv != 0ull && uv_pa != 0ull && uvstride >= g->crop_x1 && uvstride <= 4096u) ? 1 : 0;
     if (use_lut3d) {
@@ -1737,14 +1786,18 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
         }
     }
 
-    if (!fx_pick_lv_shadow_slot(st, y_bytes, uv_bytes,
-                                &dst_y_nc, &dst_uv_nc, &dst_y_wbwa, &dst_uv_wbwa)) {
-        cache->last_bypass_reason = cache->last_bypass_reason | 0x200u;
-        goto release_out;
+    {
+        uint32_t uv_y0       = is_nv12 ? (uy0 >> 1) : uy0;
+        uint64_t sh_y_bytes  = (uint64_t)ystride  * (uint64_t)g->crop_y1;
+        uint64_t sh_uv_bytes = (uint64_t)uvstride * (uint64_t)rows;
+        if (!fx_pick_lv_shadow_slot(st, sh_y_bytes, sh_uv_bytes,
+                                    &dst_y_nc, &dst_uv_nc, &dst_y_wbwa, &dst_uv_wbwa)) {
+            cache->last_bypass_reason = cache->last_bypass_reason | 0x200u;
+            goto release_out;
+        }
+        dst_y_crop  = (uint8_t *)(uintptr_t)dst_y_wbwa  + (uint64_t)ystride  * (uint64_t)uy0   + crop_x0;
+        dst_uv_crop = (uint8_t *)(uintptr_t)dst_uv_wbwa + (uint64_t)uvstride * (uint64_t)uv_y0 + crop_x0;
     }
-
-    dst_y_crop  = (uint8_t *)(uintptr_t)dst_y_wbwa  + crop_x0;
-    dst_uv_crop = (uint8_t *)(uintptr_t)dst_uv_wbwa + crop_x0;
 
     {
         ZfHdfScratch *sc = fx_get_hdf_scratch(0u);
@@ -2009,7 +2062,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
     }
 
     disp = fx_disp_state();
-    if (fx_shoot_mode() == 1u || disp == 2u || disp == 3u) return;
+    if (fx_shoot_mode() == 1u || disp == 3u || (disp == 2u && !fx_recent_still_capture())) return;
     if (fx_is_hsfc_active()) {
         st->hsfc_bypasses = st->hsfc_bypasses + 1u;
         return;
@@ -2034,7 +2087,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
     }
     /* Skip 160x120 EXIF APP1 micro-thumbnails so they never run 128x88 B-spline setup
      * or contend for Still scratch buffers (main JPEGs & 1620x1080 / 640x424 previews stay 100% graded). */
-    if (w <= 320u || h <= 240u) {
+    if ((w <= 320u && h <= 240u) || w < 64u || h < 64u) {
         st->skipped_frames = st->skipped_frames + 1u;
         return;
     }
@@ -2070,10 +2123,12 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
      * NEVER evict JPEG0's 24MP Fine* bitrate-retry entry! */
     {
         ZfPluginState *ps = zf_lut_state();
-        uint32_t part = (w >= 2000u) ? 0u : 1u;
+        uint32_t part = (w >= ZF_STILL_FULL_MIN_W) ? 0u : 1u;
         uint32_t base = part * ZFLUT_DEDUP_PART_SLOTS;
-        uint32_t cur_lut_cfg = (__atomic_load_n(&sy->ctl.generation, __ATOMIC_ACQUIRE) << 8) ^
-                               (__atomic_load_n(&ps->strength_pct, __ATOMIC_ACQUIRE) & 0xffu);
+        uint32_t cur_lut_cfg = zf_pack_lut_cfg(
+            __atomic_load_n(&sy->ctl.generation, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&ps->strength_pct, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&ps->post_gamma_idx, __ATOMIC_ACQUIRE));
         uint32_t b_tier, i;
         uint64_t now_fx, prev_t0, frame_t0 = 0ull;
         for (i = base; i < base + ZFLUT_DEDUP_PART_SLOTS; ++i) {
@@ -2085,7 +2140,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
                 uint32_t s_ep   = __atomic_load_n(&ps->fx_dedup_ep_v845[i],     __ATOMIC_ACQUIRE);
                 if (s_post == 0xffffffffu) {
                     uint64_t w_t0 = fx_read_cntvct();
-                    uint64_t w_cap = (mmio == ZF_JPEG1_MMIO || w < 2000u) ? 5280000ull : 12000000ull; /* 220ms JPEG1 / 500ms JPEG0 */
+                    uint64_t w_cap = (mmio == ZF_JPEG1_MMIO || w < ZF_STILL_FULL_MIN_W) ? 5280000ull : 12000000ull; /* 220ms JPEG1 / 500ms JPEG0 */
                     (void)__atomic_fetch_add(&sy->dedup_wait_hits, 1u, __ATOMIC_RELAXED);
                     while (__atomic_load_n(&sy->fx_dedup_post_fp[i], __ATOMIC_ACQUIRE) == 0xffffffffu &&
                            (fx_read_cntvct() - w_t0) < w_cap) {
@@ -2096,7 +2151,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
                 }
                 if (s_post == live_fp || (s_ep == eff_ep && s_pre == live_fp)) {
                     /* V8.6.0: record true fused JPEG0/JPEG1 total duration even on dedup skip */
-                    if (w >= 2000u && s_post == live_fp) {
+                    if (w >= ZF_STILL_FULL_MIN_W && s_post == live_fp) {
                         uint64_t end_t = fx_read_cntvct();
                         uint64_t ft0 = 0ull;
                         uint32_t j;
@@ -2148,7 +2203,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         {
             uint64_t elapsed_fx = (now_fx >= frame_t0) ? (now_fx - frame_t0) : 0ull;
             b_tier = zf_still_burst_tier(w, 1u);
-            if (mmio == ZF_JPEG1_MMIO && w >= 2000u) {
+            if (mmio == ZF_JPEG1_MMIO && w >= ZF_STILL_FULL_MIN_W) {
                 if (elapsed_fx > 16320000ull) { /* 680ms hard cap on jpeg_sem[1] (1000ms timeout) */
                     b_tier = 2u;
                 } else if (elapsed_fx > 13440000ull && grain_mode != ZF_PHOTO_FX_GRAIN_OFF) {
@@ -2159,7 +2214,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         }
         if (b_tier >= 2u) {
             (void)__atomic_fetch_add(&sy->burst_fx_shed_hits, 1u, __ATOMIC_RELAXED);
-            if (w >= 2000u) {
+            if (w >= ZF_STILL_FULL_MIN_W) {
                 uint32_t cur_seq  = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
                 uint32_t cur_done = __atomic_load_n(&sy->still_fx_done, __ATOMIC_ACQUIRE);
                 __atomic_store_n(&sy->still_fx_done_ep, eff_ep, __ATOMIC_RELEASE);
@@ -2218,7 +2273,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
             sp.grain_seed  = fx_seed(seq);
             sp.leak_seed   = leak_seed;
             sp.is_bw       = (*(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) ? 1u : 0u;
-            sp.fast_grain  = ((b_tier >= 1u || (mmio == ZF_JPEG1_MMIO && w >= 2000u)) ? 1u : 0u) | 2u;
+            sp.fast_grain  = ((b_tier >= 1u || (mmio == ZF_JPEG1_MMIO && w >= ZF_STILL_FULL_MIN_W)) ? 1u : 0u) | 2u;
             sp.deadline_tick = (mmio == ZF_JPEG1_MMIO) ? (frame_t0 + 18240000ull) : (frame_t0 + 52800000ull);
             sp.dt.year = 0u; sp.dt.month = 0u; sp.dt.day = 0u;
             sp.dt.hour = 0u; sp.dt.minute = 0u; sp.dt.second = 0u; sp.dt.valid = 0u;
@@ -2261,7 +2316,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
                 }
                 (void)__atomic_fetch_sub(&sy->still_in_flight, 1u, __ATOMIC_ACQ_REL);
                 __atomic_store_n(&sy->still_sc_busy[claimed_slot], 0u, __ATOMIC_RELEASE);
-                if (w >= 2000u) {
+                if (w >= ZF_STILL_FULL_MIN_W) {
                     uint64_t end_t = fx_read_cntvct();
                     uint32_t fx_us = (uint32_t)((end_t - fx_t0) / 24ull);
                     uint32_t tot_us = (uint32_t)((end_t - frame_t0) / 24ull);
@@ -2279,7 +2334,7 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         }
     }
 
-    if (w >= 2000u) {
+    if (w >= ZF_STILL_FULL_MIN_W) {
         uint32_t cur_seq  = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
         uint32_t cur_done = __atomic_load_n(&sy->still_fx_done, __ATOMIC_ACQUIRE);
         __atomic_store_n(&sy->still_fx_done_ep, eff_ep, __ATOMIC_RELEASE);

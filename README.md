@@ -10,54 +10,67 @@
 
 ---
 
-## 1. 当前版本与核心功能（`ZFLUT-V8.7.4-FILM` / ABI v3）
+## 1. 当前版本与核心功能（`ZFLUT-V8.8.6-FILM` r5 / ABI v3）
 
 基于常驻极简 EG 底包桩（ABI v3）之上的**纯 SD 卡加载 AArch64 PIE 插件（`ZFLUT.BIN`）**：
 
 - **机内 3D LUT**：自动枚举 SD 卡 `LUT/` 下最多 `32` 个 `.cube` / `.cub` / `.z8c` LUT，支持 `0%–100%` 强度调节、长按 `Fn` 原图 A/B 对比、浮条 OSD 提示、云创/优化校准状态隔离恢复、`READONLY=1` 只读保护。
 - **4 种工作模式（`LV_MODE`）**：
-  - `Mode 0`（`DUAL_HW`）：双硬件直出管线（开销最低，开放全部互斥功能组合）；
+  - `Mode 0`（`DUAL_HW`）：双硬件直出管线（开销最低，开放全部特效叠加）；
   - `Mode 1`：真 3D 实时取景 + 真 3D 静态成片（NEON 加速）；
   - `Mode 2`：仅成片真 3D 模式（最小取景开销）；
-  - `Mode 3`：硬件取景 + 真 3D 静态成片（V8.6.6+ 新增）。
-- **胶片光学与质感管线**（纯 SD 卡插件层）：
+  - `Mode 3`：硬件取景 + 真 3D 静态成片。
+- **胶片光学、底图与影调管线**（纯 SD 卡插件层）：
   - **柔光 / HDF（10 档）**：白柔 `1/4, 1/2, 1`、黑柔 `1/4, 1/2, 1`、双尺度 IIR HDF `Lo/Md/Hi`（取景 + 成片）；
   - **仿真胶片颗粒（7 档）**：彩负 / 黑白 `Lo/Md/Hi`（各向同性银盐聚团与密度曲线）；
-  - **随机流光（9 档 / 真 3D 下 5 档）**：盲盒后台成片模式（1～4 档）与实时所见即所得取景模式（5～8 档，2D `C²` 三次 B 样条多光斑）；
+  - **随机流光（9 档 / 真 3D 下 5 档）**：盲盒后台成片模式（1～4 档）与实时所见即所得取景模式（5～8 档）；
+  - **底图优化校准 + 影调微调**：内置 Standard / Neutral / Flat 预设、`Contrast / Saturation / Brightness` 调节与全模式统一 `POST_GAMMA`（`0.75..1.25`）；
   - **石英日期水印**：**已于 V8.6.8 移除**（交由 `QHXWL/zf-mods` 的 `48-date-stamp` 模块负责，不再在插件内提供）。
-- **V8.7.0 → V8.7.4 关键性能与稳定性进展**：
-  - **真 3D 取景提速与防撕裂**：`8x4` NV12 / `8x2` NV16 色度复用 + `dy1d_64` 64-bin 亮度增量表（2×`tbl`），实测 LCD 取景 `LV3D ≈ 5.37 / 6.77 ms`；`fx_direct_y_pa` 剥离高地址别名并增加 DMA 撕裂防护。
-  - **取消误触发的单拍降帧节流**：移除 RAW+JPEG 单拍 11 fps 节流，改为按排队深度分级退让。
-  - **根治 150 Hz OSD 徽章风暴且零闪烁**：从 Slot 13 热路径与 60 Hz `tick` 移除徽章同步，改为单显示单元 60 Hz VSync 守卫（`zf_osd_badge_sync_unit`）+ 5 点快速探针，兼顾流畅帧率与图标零闪烁。
-  - 完整变更见 [zf-photo-lut/docs/CHANGELOG_V8.md](zf-photo-lut/docs/CHANGELOG_V8.md)。
+- **V8.7.5 → V8.8.6 r5 关键进展**：
+  - **V8.8.3 / V8.8.4**：`.text` 安全瘦身、优化校准底图预设、影调微调与全模式 `POST_GAMMA`（`0.75..1.25`）。
+  - **V8.8.5**：修复 `set_strength_locked()` 旧 4 MiB 清零越界、将 `bake_lv3d_lut_locked` 纳入写锁并修正 `generation` 递增时机；以扇区对齐 `read_exact_at` 修复 SDHCI ADMA2 64B 伪共享导致的 `ZFLUT.CACHE` 读取失败；消除即时回放退出 1 帧原图闪现。
+  - **V8.8.6 r5**：新增**自适应 6 档连拍快门护栏**（基于尼康原生 Release-Control SW2 抑制 API `0x40f9a10c` → `0x40fa1948`/`0x40fa19bc` `bit 30`，含队列空检查防洪泛与 `dmb ish` 跨任务竞态闭合）；在真 3D 模式下**变灰锁定尼康原生「包围曝光」**（`0x2b6e` / `pid 0x8d`，不写入相机属性）。
+  - 完整变更见 [zf-photo-lut/docs/CHANGELOG_V8.md](zf-photo-lut/docs/CHANGELOG_V8.md)；完整互锁说明见 [zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md)。
 
 ---
 
-## 2. 重要注意事项：功能互锁禁用规则与真 3D 快门节奏提醒
+## 2. 功能互锁规则与自适应 6 档连拍快门护栏
 
 > [!IMPORTANT]
-> **请务必在实拍前了解以下保护性互锁规则与快门节奏要求！**
+> **以下互锁与限速均为主动保护机制（非故障），不修改相机出厂校准/NVRAM 属性。完整细节见 [FEATURE_INTERLOCKS_V886.md](zf-photo-lut/docs/FEATURE_INTERLOCKS_V886.md)。**
 
-### 2.1 某些功能开启后，某些互斥功能会自动禁用 / 隐藏
+### 2.1 功能互锁矩阵
 
-为防止内存带宽争抢、双重效果叠加或原厂硬件信号量超时，插件内置了以下自动互锁机制（**属于主动保护，非故障**）：
-
-| 触发条件 | 被自动禁用 / 隐藏的功能 | 原因与说明 |
+| 主动状态 / 触发条件 | 被自动禁用 / 旁路 / 降档的功能 | 说明 |
 | --- | --- | --- |
-| **真 3D 模式（Mode 1 / 2 / 3）下开启柔光 / HDF** | **插件仿真胶片颗粒**自动关闭 | 防止单张 24MP 硬件 JPEG 超时（柔光优先） |
-| **真 3D 模式（Mode 1 / 2 / 3）下开启仿真胶片颗粒** | **柔光 / HDF** 自动关闭 | 与上一条双向互斥；仅 **Mode 0（双硬件直出）** 允许同时叠加柔光/HDF + 仿真颗粒 |
-| **开启相机「原厂照片胶片颗粒」**（全模式通用） | **插件仿真胶片颗粒**自动禁用（菜单开启会被置关，成片跳过） | 避免原厂颗粒与插件颗粒双重叠加 |
-| **处于真 3D 模式（Mode 1 / 2 / 3）** | **「流光实时取景预览」禁用**（菜单由 9 项收敛为 5 项，原选 5～8 档自动降级为对应 1～4 档后台合成） | 仅保留后台成片流光以保证取景流畅；仅 **Mode 0（双硬件直出）** 开放完整 9 项含实时预览流光 |
-| **高速连拍（HSFC / C15 / C30）或视频模式** | 照片插件特效管线自动旁路 | 保障高速连拍与录像管线稳定 |
-| **日期水印功能** | 已从插件移除 | 避免与 `QHXWL/zf-mods`（`48-date-stamp`）冲突重复 |
+| **视频模式（`shoot_mode != 0`）** | 3D LUT、柔光/HDF、插件颗粒、漏光、连拍护栏、i 菜单重定向全部旁路 | 100% 保持原厂视频管线行为 |
+| **拍照 + 黑白模式（`bw_mode != 0`）** | 3D LUT 旁路且不锁优化校准 | 柔光/HDF、颗粒、漏光仍可用，连拍护栏按非真 3D 档位计算 |
+| **拍照 + 彩色 + 激活 3D LUT** | 照片菜单/我的菜单中的「设定优化校准（含尼康云创）」「管理优化校准」「设定优化校准(HLG)」变灰锁定；i 菜单点击彩色优化校准磁贴重定向至 3D LUT 选择器 | 关闭 LUT 或切黑白/视频后自动解锁 |
+| **真 3D 模式（Mode 1 / 2 / 3）下柔光/HDF ↔ 插件颗粒** | 两者双向互斥，开启其一时另一项变灰；切换进入或开机冲突时**柔光/HDF 优先**（自动清零插件颗粒） | 仅 **Mode 0（双硬件直出）** 允许柔光/HDF 与插件颗粒叠加 |
+| **真 3D 模式（Mode 1 / 2 / 3）下的随机漏光** | 隐藏并禁用实时取景预览档（`5..8`），自动降档为对应仅照片后台合成档（`1..4`） | 仅 **Mode 0** 开放 `0..8` 全部档位 |
+| **真 3D 模式（Mode 1 / 2 / 3）下的「包围曝光」**（V8.8.6 r5） | 照片拍摄菜单第 40 行（`0x2b6e`）与 `pid 0x8d`（含我的菜单）变灰禁用 | 不写相机属性：①进入真 3D 前已手动开启的包围曝光不会自动关闭（建议先手动关掉）；②i 菜单自定义磁贴建议上机确认 |
+| **尼康原生「胶片颗粒选项」↔ 插件颗粒（全模式）** | 双向互斥，**原生颗粒优先**（原生开时插件颗粒变灰并清零；插件颗粒开时原生菜单行 `0x2d52` / `pid 0x79` 变灰） | 避免双重颗粒叠加，始终保留退出路径 |
+| **快捷键 / 成片处理 / 只读保护** | `Fn+拨盘` / `录像键` / `AE-L` 仅在 LiveView 生效；`still_in_flight` 期间延迟切槽与调强度；`READONLY=1` 屏蔽后台 `ZFLUT.CFG` 自动写入 | 避免菜单误触、并发死锁与无意义 SD 卡写入 |
 
-### 2.2 真 3D 模式快门节奏强提示（防掉帧保护 / 防死机保护）
+### 2.2 自适应 6 档连拍快门护栏（V8.8.6 r5）
+
+基于尼康原生 Release-Control SW2 抑制 API（仅作用于**拍照 + 普通连拍 `CL`/`CH`/`H+`**；单拍 `S`、自拍、视频不拦截）：
+
+| 档位 | 条件组合 | 连拍策略 | 最小帧间隔 |
+| --- | --- | --- | :---: |
+| **Tier 1** | `C15` / `C30` 高速画面捕捉（HSFC） | 0 ms 硬件 MIPU 接管，**不限速** | `0 ms` |
+| **Tier 2** | Mode 0（或 LUT 关）且无柔光/颗粒（含仅漏光） | **不限速** | `0 ms` |
+| **Tier 3** | Mode 0 + 仅颗粒 | 限速 **≤ 4 FPS** | `250 ms` |
+| **Tier 4** | Mode 0 + 仅柔光/HDF | 限速 **≤ 3 FPS** | `333 ms` |
+| **Tier 5a** | 纯真 3D（无柔光/颗粒，含仅漏光） | 限速 **≤ 2 FPS** | `500 ms` |
+| **Tier 5b** | Mode 0 + 柔光/HDF + 颗粒 | 限速 **≤ 2 FPS** | `500 ms` |
+| **Tier 6** | **真 3D + 柔光/HDF** 或 **真 3D + 颗粒** | **软件锁死单拍**（按住只拍 1 张，抬手解锁） | `9999 ms` |
+
+- **CL 低速夹紧**：绝不加速用户设定的更慢 `CL` 档位（如 `1–3 FPS`）。
+- **防洪泛与防死锁**：150 ms 重发看门狗仅在释放队列为空（`0x0a03cd8c90 == 0`）时补发；`dmb ish`（`__ATOMIC_SEQ_CST`）闭合抬手与投递 SET 间的跨任务竞态；每次 tick 复核 `GPIO 0x24` 并设 30 秒硬超时自动解锁。
 
 > [!WARNING]
-> **开启真 3D 模式（Mode 1 / Mode 2 / Mode 3）后，请勿按快门过快！**
-> - 真 3D 模式下每张 24MP 成片均需 CPU/NEON 后台计算与缓存写回；若短时间内连续快速按快门导致**后台任务积压过多**，会触发系统的**实时取景掉帧保护 / 降级保护**（表现为取景帧率下降、读写灯长时间常亮）。
-> - 极端积压情况下，甚至可能触及原厂硬件 JPEG `1000ms / 3000ms` 信号量超限，从而**触发死机或「快门已关闭」保护**。
-> - **使用建议**：真 3D 模式下请保持舒缓的单拍节奏（留意读写指示灯熄灭后再按下一张）；若需要连续快拍或同时开启柔光 + 颗粒 + 实时流光，请切换至 **Mode 0（双硬件直出）**。
+> **真 3D 模式仍建议留意读写灯节奏**。r5 已完成宿主单元测试（11/11 PASS）与反汇编审计，仍待更多实机场景长期回归；如遇异常请按下方方式自救恢复。
 
 ---
 
@@ -84,15 +97,17 @@ Windows PowerShell 示例：
 ```powershell
 $env:ZF_AARCH64_GCC_BIN = "C:\path\to\xpack-aarch64-none-elf-gcc-15.2.1-1.1\bin"
 python zf-photo-lut\card_loader\tools\build_plugin.py `
-  --abi-version 3 --plugin-version 874 --tag ZFLUT-V8.7.4-FILM `
-  --out build_out\ZFLUT_V874.BIN
+  --abi-version 3 --plugin-version 886 --tag ZFLUT-V8.8.6-FILM `
+  --out build_out\ZFLUT_V886.BIN
 ```
 
 Linux / macOS / WSL 示例：
 
 ```bash
 export ZF_AARCH64_GCC_BIN="/path/to/xpack-aarch64-none-elf-gcc-15.2.1-1.1/bin"
-python3 zf-photo-lut/card_loader/tools/build_plugin.py   --abi-version 3 --plugin-version 874 --tag ZFLUT-V8.7.4-FILM   --out build_out/ZFLUT_V874.BIN
+python3 zf-photo-lut/card_loader/tools/build_plugin.py \
+  --abi-version 3 --plugin-version 886 --tag ZFLUT-V8.8.6-FILM \
+  --out build_out/ZFLUT_V886.BIN
 ```
 
 > 提醒：编译产物为对应 ABI v3 的纯 SD 卡插件；部署前请先备份卡内旧版 `LUT/ZFLUT.BIN`，勿改动 `DCIM/` 与已有 `LUT/ZFLUT.CFG`。
@@ -102,7 +117,7 @@ python3 zf-photo-lut/card_loader/tools/build_plugin.py   --abi-version 3 --plugi
 ## 5. 仓库目录结构
 
 ```text
-README.md                               项目说明、功能互锁/快门节奏提醒、免责摘要与编译指南
+README.md                               项目说明、功能互锁/6档快门护栏、免责摘要与编译指南
 DISCLAIMER.md                           完整免责声明与风险告知（中英双语）
 TROUBLESHOOTING.md                      紧急恢复、常见问题排查与错误码表
 AGENTS.md                               Priority-0 硬件防变砖硬性红线
@@ -114,12 +129,12 @@ requirements.txt                        可选 Python 工具依赖
 zf-photo-lut/
   card_loader/
     include/zf_card_abi.h               冻结 ABI v3 契约（底包桩 <-> 卡载插件）
-    plugin/                             V8.7.4 卡载插件 C/ASM/LD 源码
+    plugin/                             V8.8.6 r5 卡载插件 C/ASM/LD 源码（含底图与 POST_GAMMA 头文件）
     stub/                               常驻极简 EG 底包桩参考源码
     tools/                              插件/底包编译脚本与 LUT 工坊工具
   src/                                  Route A 核心 LUT 算法与控制平面源码
   tools/                                .cube 预检/降采样/.z8c 打包与辅助脚本
-  docs/                                 架构文档、风险清单、使用手册与 V8 更新日志
+  docs/                                 架构文档、互锁说明、V-Log 评估、风险清单与 V8 更新日志
 ```
 
 ---

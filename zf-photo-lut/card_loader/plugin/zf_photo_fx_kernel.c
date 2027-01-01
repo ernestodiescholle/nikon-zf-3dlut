@@ -9,6 +9,12 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define FX_COLD __attribute__((optimize("Os")))
+#else
+#define FX_COLD
+#endif
+
 static inline uint64_t fx_kernel_cntvct(void)
 {
     uint64_t v;
@@ -1618,6 +1624,23 @@ static inline __attribute__((always_inline)) uint32_t fx_lv3d_eval_tetra_packed(
     return dy_u8 | (((b >> 4u) & 0xFFu) << 8u) | (((ac >> 20u) & 0xFFu) << 16u);
 }
 
+/* V8.8.2: 4x4 Bayer matrix (0..15) + precomputed LE row constants for D2 dither
+ * (zero prologue loops & minimal GPR pressure). Matches FX_HDF_DITH2(r, x) for x = 0..3:
+ * k_hdf_bayer4[(r + 2) & 3][(x + 1) & 3] * 16 + 8. */
+static const uint8_t k_hdf_bayer4[4][4] = {
+    { 0u,  8u,  2u, 10u},
+    {12u,  4u, 14u,  6u},
+    { 3u, 11u,  1u,  9u},
+    {15u,  7u, 13u,  5u},
+};
+static const uint32_t k_hdf_bayer_d2[4] = {
+    0x389818b8u, /* r=0 -> row 2 col+1: 184,  24, 152,  56 */
+    0xf858d878u, /* r=1 -> row 3 col+1: 120, 216,  88, 248 */
+    0x08a82888u, /* r=2 -> row 0 col+1: 136,  40, 168,   8 */
+    0xc868e848u, /* r=3 -> row 1 col+1:  72, 232, 104, 200 */
+};
+#define FX_HDF_DITH2(r, x) ((uint32_t)k_hdf_bayer4[((r) + 2u) & 3u][((x) + 1u) & 3u] * 16u + 8u)
+
 #if defined(__aarch64__) && defined(__ARM_NEON)
 /* Aligned 16-pixel centered Q4 HDF screen-blend directly in NEON registers using left/right-padded
  * alpha-premultiplied q4_pad[0..gw+1]. Eliminates per-pixel alpha multiply & register pressure! */
@@ -2565,34 +2588,64 @@ static __attribute__((noinline)) void fx_build_hdf_row_u8_pair_padded(
     u8_pad[gw + 1u] = dst[gw - 1u];
 }
 
-static inline uint8_t fx_hdf_blend_u8_scalar_px(uint8_t p_in, uint32_t x, uint32_t gw, const uint8_t *row_u8)
+static inline uint8_t fx_hdf_blend_u8_scalar_px(uint8_t p_in, uint32_t x, uint32_t gw, const uint8_t *row_u8,
+                                                uint32_t r)
 {
-    uint32_t bl;
+    uint32_t m, bl;
     if (x < 8u) {
-        bl = row_u8[0];
+        m = (uint32_t)row_u8[0] << 4;
     } else {
         uint32_t xp  = x - 8u;
         uint32_t bx0 = xp >> 4;
         if (bx0 >= gw - 1u) {
-            bl = row_u8[gw - 1u];
+            m = (uint32_t)row_u8[gw - 1u] << 4;
         } else {
             uint32_t wx = xp & 15u, iwx = 16u - wx;
-            bl = ((uint32_t)row_u8[bx0] * iwx + (uint32_t)row_u8[bx0 + 1u] * wx + 8u) >> 4;
+            m = (uint32_t)row_u8[bx0] * iwx + (uint32_t)row_u8[bx0 + 1u] * wx;
         }
     }
+    bl = (m + 8u) >> 4;
     if (bl == 0u) return p_in;
-    return fx_clamp_u8((int32_t)p_in + ((((255 - (int32_t)p_in) * (int32_t)bl) + 128) >> 8));
+    return fx_clamp_u8((int32_t)p_in + (int32_t)(((uint32_t)(255 - (int32_t)p_in) * bl + FX_HDF_DITH2(r, x)) >> 8));
 }
 
-/* Fused 2-row NV12 pair kernel: processes yr0 & yr1 together, sharing y1d registers, dy_buf unpack,
- * 8-bit centered HDF bloom interpolation, USQADD signed-to-unsigned saturation, and zero-bloom tile skip! */
-static __attribute__((noinline)) void fx_lv3d_y_hdf_pair_l1(
-    const uint8_t *s_yr0, uint8_t *d_yr0, uint32_t ystride, uint32_t w, uint32_t gw,
-    const uint8_t *y1d, const int8_t *dy_buf,
-    const uint8_t *u8_pad)
+/* Tail helper extracted out of fx_lv3d_y_hdf_pair_l1 to keep AArch64 NEON register pressure low
+ * and eliminate stack spills in the hot LiveView pair path. Packs (x, w) and (gw, y & 3) so all
+ * arguments stay in x0..x7 (0 stack args, tail-call eligible). */
+static __attribute__((noinline)) void fx_lv3d_y_hdf_pair_tail(
+    const uint8_t *s_yr0, uint8_t *d_yr0, uint32_t ystride, uint32_t x_w,
+    uint32_t gw_y, const uint8_t *y1d, const int8_t *dy_buf, const uint8_t *u8_pad)
 {
     const uint8_t *s_yr1 = s_yr0 + ystride;
     uint8_t *d_yr1 = d_yr0 + ystride;
+    uint32_t x  = x_w >> 16;
+    uint32_t w  = x_w & 0xFFFFu;
+    uint32_t gw = gw_y & 0xFFFFu;
+    uint32_t y  = gw_y >> 16;
+    for (; x + 1u < w; x += 2u) {
+        int8_t d = dy_buf[x >> 1];
+        d_yr0[x]      = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x]],      d), x,      gw, u8_pad + 1u, y);
+        d_yr0[x + 1u] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x + 1u]], d), x + 1u, gw, u8_pad + 1u, y);
+        d_yr1[x]      = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x]],      d), x,      gw, u8_pad + 1u, y + 1u);
+        d_yr1[x + 1u] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x + 1u]], d), x + 1u, gw, u8_pad + 1u, y + 1u);
+    }
+    if (x < w) {
+        int8_t d = (x > 0u) ? dy_buf[(x - 1u) >> 1] : 0;
+        d_yr0[x] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x]], d), x, gw, u8_pad + 1u, y);
+        d_yr1[x] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x]], d), x, gw, u8_pad + 1u, y + 1u);
+    }
+}
+
+/* Fused 2-row NV12 pair kernel: processes yr0 & yr1 together, sharing y1d registers, dy_buf unpack,
+ * 8-bit centered HDF bloom interpolation with V8.8.1 4x4 Bayer ordered dither, USQADD saturation.
+ * gw_y packs (gw & 0xFFFFu) | ((y & 3u) << 16) so all 8 args fit in x0..x7 (0 stack args). */
+static __attribute__((noinline)) void fx_lv3d_y_hdf_pair_l1(
+    const uint8_t *s_yr0, uint8_t *d_yr0, uint32_t ystride, uint32_t w,
+    uint32_t gw_y, const uint8_t *y1d, const int8_t *dy_buf, const uint8_t *u8_pad)
+{
+    const uint8_t *s_yr1 = s_yr0 + ystride;
+    uint8_t *d_yr1 = d_yr0 + ystride;
+    uint32_t y = gw_y >> 16;
     uint32_t x = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     static const uint8_t k_wx_cent16[16]  = { 8u,  9u, 10u, 11u, 12u, 13u, 14u, 15u,
@@ -2606,6 +2659,8 @@ static __attribute__((noinline)) void fx_lv3d_y_hdf_pair_l1(
     const uint8x16_t c64   = vdupq_n_u8(64u);
     const uint8x16_t v_wx  = vld1q_u8(k_wx_cent16);
     const uint8x16_t v_iwx = vld1q_u8(k_iwx_cent16);
+    const uint32_t pat_d2a = k_hdf_bayer_d2[y & 3u];
+    const uint32_t pat_d2b = k_hdf_bayer_d2[(y + 1u) & 3u];
 
     for (; x + 16u <= w; x += 16u) {
         uint8x16_t a  = vld1q_u8(s_yr0 + x);
@@ -2630,43 +2685,65 @@ static __attribute__((noinline)) void fx_lv3d_y_hdf_pair_l1(
         }
 
         if ((u0 | u1 | u2) != 0u) {
-            uint8x16_t bL16 = vcombine_u8(vdup_n_u8((uint8_t)u0), vdup_n_u8((uint8_t)u1));
-            uint8x16_t bR16 = vcombine_u8(vdup_n_u8((uint8_t)u1), vdup_n_u8((uint8_t)u2));
-            uint16x8_t m_lo = vmlal_u8(vmull_u8(vget_low_u8(bL16), vget_low_u8(v_iwx)),
-                                       vget_low_u8(bR16), vget_low_u8(v_wx));
-            uint16x8_t m_hi = vmlal_high_u8(vmull_high_u8(bL16, v_iwx), bR16, v_wx);
-            uint8x16_t bl   = vrshrn_high_n_u16(vrshrn_n_u16(m_lo, 4), m_hi, 4);
-            uint8x16_t ia   = vmvnq_u8(ra);
-            uint8x16_t ib   = vmvnq_u8(rb);
-            ra = vqaddq_u8(ra, vrshrn_high_n_u16(vrshrn_n_u16(vmull_u8(vget_low_u8(ia), vget_low_u8(bl)), 8),
-                                                 vmull_high_u8(ia, bl), 8));
-            rb = vqaddq_u8(rb, vrshrn_high_n_u16(vrshrn_n_u16(vmull_u8(vget_low_u8(ib), vget_low_u8(bl)), 8),
-                                                 vmull_high_u8(ib, bl), 8));
+            /* Zero-cost barrier keeps 2 D2 Bayer row constants in GPRs instead of hoisting Q-vectors
+             * across the 4-bank b0..b3 vqtbl4q/vqtbx4q sequence. */
+            uint32_t pd2a = pat_d2a, pd2b = pat_d2b;
+            __asm__ volatile("" : "+r"(pd2a), "+r"(pd2b));
+            uint8x16_t bL16  = vcombine_u8(vdup_n_u8((uint8_t)u0), vdup_n_u8((uint8_t)u1));
+            uint8x16_t bR16  = vcombine_u8(vdup_n_u8((uint8_t)u1), vdup_n_u8((uint8_t)u2));
+            uint16x8_t m_lo  = vmlal_u8(vmull_u8(vget_low_u8(bL16), vget_low_u8(v_iwx)),
+                                        vget_low_u8(bR16), vget_low_u8(v_wx));
+            uint16x8_t m_hi  = vmlal_high_u8(vmull_high_u8(bL16, v_iwx), bR16, v_wx);
+            uint8x16_t bl    = vcombine_u8(vrshrn_n_u16(m_lo, 4), vrshrn_n_u16(m_hi, 4));
+            uint8x16_t ia    = vmvnq_u8(ra);
+            uint8x16_t v_d2a = vreinterpretq_u8_u32(vdupq_n_u32(pd2a));
+            ra = vqaddq_u8(ra, vshrn_high_n_u16(
+                     vshrn_n_u16(vaddw_u8(vmull_u8(vget_low_u8(ia), vget_low_u8(bl)), vget_low_u8(v_d2a)), 8),
+                     vaddw_high_u8(vmull_high_u8(ia, bl), v_d2a), 8));
+            uint8x16_t ib    = vmvnq_u8(rb);
+            uint8x16_t v_d2b = vreinterpretq_u8_u32(vdupq_n_u32(pd2b));
+            rb = vqaddq_u8(rb, vshrn_high_n_u16(
+                     vshrn_n_u16(vaddw_u8(vmull_u8(vget_low_u8(ib), vget_low_u8(bl)), vget_low_u8(v_d2b)), 8),
+                     vaddw_high_u8(vmull_high_u8(ib, bl), v_d2b), 8));
         }
 
         vst1q_u8(d_yr0 + x, ra);
         vst1q_u8(d_yr1 + x, rb);
     }
 #endif
-    for (; x + 1u < w; x += 2u) {
-        int8_t d = dy_buf[x >> 1];
-        d_yr0[x]      = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x]],      d), x,      gw, u8_pad + 1u);
-        d_yr0[x + 1u] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x + 1u]], d), x + 1u, gw, u8_pad + 1u);
-        d_yr1[x]      = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x]],      d), x,      gw, u8_pad + 1u);
-        d_yr1[x + 1u] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x + 1u]], d), x + 1u, gw, u8_pad + 1u);
-    }
     if (x < w) {
-        int8_t d = (x > 0u) ? dy_buf[(x - 1u) >> 1] : 0;
-        d_yr0[x] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr0[x]], d), x, gw, u8_pad + 1u);
-        d_yr1[x] = fx_hdf_blend_u8_scalar_px(fx_lv3d_add_sat_u8(y1d[s_yr1[x]], d), x, gw, u8_pad + 1u);
+        fx_lv3d_y_hdf_pair_tail(s_yr0, d_yr0, ystride, (x << 16) | (w & 0xFFFFu),
+                                gw_y, y1d, dy_buf, u8_pad);
     }
 }
 
-/* Single-pass register-fused y1d[0..255] + dy_buf + centered Q4 HDF screen-blend (leaves d_yr in L1D) */
+static inline uint8_t fx_hdf_blend_q4_dither_px(uint8_t p_in, uint32_t x, uint32_t gw,
+                                                const uint16_t *row_q4, uint32_t r)
+{
+    uint32_t m, bl;
+    if (x < 8u) {
+        m = (uint32_t)row_q4[0] << 4;
+    } else {
+        uint32_t xp  = x - 8u;
+        uint32_t bx0 = xp >> 4;
+        if (bx0 >= gw - 1u) {
+            m = (uint32_t)row_q4[gw - 1u] << 4;
+        } else {
+            uint32_t wx = xp & 15u, iwx = 16u - wx;
+            m = (uint32_t)row_q4[bx0] * iwx + (uint32_t)row_q4[bx0 + 1u] * wx;
+        }
+    }
+    bl = (m + 128u) >> 8;
+    if (bl > 255u) bl = 255u;
+    if (bl == 0u) return p_in;
+    return fx_clamp_u8((int32_t)p_in + (int32_t)(((uint32_t)(255 - (int32_t)p_in) * bl + FX_HDF_DITH2(r, x)) >> 8));
+}
+
+/* Single-pass register-fused y1d[0..255] + dy_buf + centered Q4 HDF screen-blend (V8.8.1 Bayer dither) */
 static __attribute__((noinline)) void fx_lv3d_y_hdf_row_l1(
     const uint8_t *s_yr, uint8_t *d_yr, uint32_t w, uint32_t gw,
     const uint8_t *y1d, const int8_t *dy_buf,
-    const uint16_t *q4_pad)
+    const uint16_t *q4_pad, uint32_t yrow)
 {
     uint32_t x = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -2683,6 +2760,7 @@ static __attribute__((noinline)) void fx_lv3d_y_hdf_row_l1(
     const uint16x8_t v_iwx_lo16 = vld1q_u16(k_iwx_lo16);
     const uint16x8_t v_wx_hi16  = vld1q_u16(k_wx_hi16);
     const uint16x8_t v_iwx_hi16 = vld1q_u16(k_iwx_hi16);
+    const uint32_t pat_d2 = k_hdf_bayer_d2[yrow & 3u];
 
     for (; x + 16u <= w; x += 16u) {
         uint8x16_t a  = vld1q_u8(s_yr + x);
@@ -2697,7 +2775,19 @@ static __attribute__((noinline)) void fx_lv3d_y_hdf_row_l1(
             ra = vsqaddq_u8(ra, d16);
         }
         if ((qp[0] | qp[1] | qp[2]) != 0u) {
-            ra = fx_hdf_reg16_q4_neon(ra, qp, v_wx_hi16, v_iwx_hi16, v_wx_lo16, v_iwx_lo16);
+            uint32_t pd2 = pat_d2;
+            __asm__ volatile("" : "+r"(pd2));
+            uint16x8_t bL   = vdupq_n_u16(qp[0]);
+            uint16x8_t bM   = vdupq_n_u16(qp[1]);
+            uint16x8_t bR   = vdupq_n_u16(qp[2]);
+            uint16x8_t m_lo = vmlaq_u16(vmulq_u16(bL, v_iwx_hi16), bM, v_wx_hi16);
+            uint16x8_t m_hi = vmlaq_u16(vmulq_u16(bM, v_iwx_lo16), bR, v_wx_lo16);
+            uint8x16_t bl   = vcombine_u8(vrshrn_n_u16(m_lo, 8), vrshrn_n_u16(m_hi, 8));
+            uint8x16_t v_d2 = vreinterpretq_u8_u32(vdupq_n_u32(pd2));
+            uint8x16_t ia   = vmvnq_u8(ra);
+            ra = vqaddq_u8(ra, vshrn_high_n_u16(
+                     vshrn_n_u16(vaddw_u8(vmull_u8(vget_low_u8(ia), vget_low_u8(bl)), vget_low_u8(v_d2)), 8),
+                     vaddw_high_u8(vmull_high_u8(ia, bl), v_d2), 8));
         }
         vst1q_u8(d_yr + x, ra);
     }
@@ -2706,13 +2796,13 @@ static __attribute__((noinline)) void fx_lv3d_y_hdf_row_l1(
         int8_t d = dy_buf[x >> 1];
         uint8_t y0 = fx_lv3d_add_sat_u8(y1d[s_yr[x]], d);
         uint8_t y1 = fx_lv3d_add_sat_u8(y1d[s_yr[x + 1u]], d);
-        d_yr[x]      = fx_hdf_blend_scalar_px(y0, x,      gw, q4_pad + 1u, 0, 0, 0, (const int8_t *)0, 0u, 0u);
-        d_yr[x + 1u] = fx_hdf_blend_scalar_px(y1, x + 1u, gw, q4_pad + 1u, 0, 0, 0, (const int8_t *)0, 0u, 0u);
+        d_yr[x]      = fx_hdf_blend_q4_dither_px(y0, x,      gw, q4_pad + 1u, yrow);
+        d_yr[x + 1u] = fx_hdf_blend_q4_dither_px(y1, x + 1u, gw, q4_pad + 1u, yrow);
     }
     if (x < w) {
         int8_t d = (x > 0u) ? dy_buf[(x - 1u) >> 1] : 0;
         uint8_t y0 = fx_lv3d_add_sat_u8(y1d[s_yr[x]], d);
-        d_yr[x] = fx_hdf_blend_scalar_px(y0, x, gw, q4_pad + 1u, 0, 0, 0, (const int8_t *)0, 0u, 0u);
+        d_yr[x] = fx_hdf_blend_q4_dither_px(y0, x, gw, q4_pad + 1u, yrow);
     }
 }
 
@@ -2766,7 +2856,8 @@ static __attribute__((noinline)) void fx_lv3d_hdf_finish_pair(
 {
     uint8_t *d_yr1 = d_yr0 + p->ystride;
     fx_build_hdf_row_u8_pair_padded(core, gw, gh, y, hdf_alpha, q4_u8);
-    fx_lv3d_y_hdf_pair_l1(s_yr0, d_yr0, p->ystride, p->w, gw, p->lv3d->y1d, cur_dy, q4_u8);
+    fx_lv3d_y_hdf_pair_l1(s_yr0, d_yr0, p->ystride, p->w,
+                          (gw & 0xFFFFu) | ((y & 3u) << 16), p->lv3d->y1d, cur_dy, q4_u8);
     if (lk && y + 1u >= lk->y_min && y < lk->y_max) {
         fx_apply_lv_leak_pair_l1(d_yr0, d_yr1, p->is_bw ? (uint8_t *)0 : d_uvr,
                                  p->w, p->h, y, lk, (uint8_t *)(void *)p->hdf_scratch->tile_l1);
@@ -2979,7 +3070,7 @@ static __attribute__((noinline)) void fx_lv3d_hdf_fused_frame(
                 cur_dy = dy_buf;
             }
             fx_build_hdf_row_q4_padded(core, gw, gh, ly, hdf_alpha, q4_pad0);
-            fx_lv3d_y_hdf_row_l1(s_yr, d_yr, w, gw, lv3d->y1d, cur_dy, q4_pad0);
+            fx_lv3d_y_hdf_row_l1(s_yr, d_yr, w, gw, lv3d->y1d, cur_dy, q4_pad0, ly);
             if (lk && ly >= lk->y_min && ly < lk->y_max) {
                 fx_apply_lv_leak_single_l1(d_yr, p->is_bw ? (uint8_t *)0 : d_uvr,
                                            w, h, ly, lk, (uint8_t *)(void *)sc->tile_l1);
@@ -3011,7 +3102,7 @@ static __attribute__((noinline)) void fx_lv3d_hdf_fused_frame(
                 cur_dy = dy_buf;
             }
             fx_build_hdf_row_q4_padded(core, gw, gh, y, hdf_alpha, q4_pad0);
-            fx_lv3d_y_hdf_row_l1(s_yr, d_yr, w, gw, lv3d->y1d, cur_dy, q4_pad0);
+            fx_lv3d_y_hdf_row_l1(s_yr, d_yr, w, gw, lv3d->y1d, cur_dy, q4_pad0, y);
             if (lk && y >= lk->y_min && y < lk->y_max) {
                 fx_apply_lv_leak_single_l1(d_yr, p->is_bw ? (uint8_t *)0 : d_uvr,
                                            w, h, y, lk, (uint8_t *)(void *)sc->tile_l1);
@@ -3926,7 +4017,7 @@ static __attribute__((noinline)) void fx_lv3d_mist_fused_frame(
     fx_dsb_sy();
 }
 
-static void fx_decode_modes(uint32_t modes_shift, int *use_mist, int *is_black_mist,
+static FX_COLD void fx_decode_modes(uint32_t modes_shift, int *use_mist, int *is_black_mist,
                             int *use_hdf, uint32_t *hdf_tier, int32_t *mist_alpha,
                             int32_t *k_core, int32_t *k_wide,
                             int *use_grain, int *is_hp5, int32_t *grain_amp)
@@ -4217,7 +4308,7 @@ static inline int32_t fx_leak_rand_range(uint32_t *rng, int32_t lo, int32_t hi)
     return lo + (int32_t)(fx_apply_xorshift32(rng) % span);
 }
 
-static void fx_build_leak_add_lobe(ZfLeakLobe *dst, uint32_t *cnt,
+static FX_COLD void fx_build_leak_add_lobe(ZfLeakLobe *dst, uint32_t *cnt,
                                    int32_t uc, int32_t vc, int32_t rx_q10, int32_t ry_q10,
                                    int32_t deg, int32_t am, int32_t as,
                                    int32_t w_amp, int32_t w_ph)
@@ -4241,7 +4332,7 @@ static void fx_build_leak_add_lobe(ZfLeakLobe *dst, uint32_t *cnt,
     *cnt = i + 1u;
 }
 
-static void fx_build_leak_blur3_grid(uint16_t *grid, uint16_t *tmp)
+static FX_COLD void fx_build_leak_blur3_grid(uint16_t *grid, uint16_t *tmp)
 {
     uint32_t pass, gy, gx;
     for (pass = 0u; pass < 3u; ++pass) {
@@ -4269,7 +4360,7 @@ static void fx_build_leak_blur3_grid(uint16_t *grid, uint16_t *tmp)
     }
 }
 
-static void fx_build_leak_init_tables(ZfLeakScratch *ls, uint32_t w, uint32_t leak_mode, uint32_t pal)
+static FX_COLD void fx_build_leak_init_tables(ZfLeakScratch *ls, uint32_t w, uint32_t leak_mode, uint32_t pal)
 {
     uint32_t f, i, x, wm1;
     uint32_t exp_step = 64899u; /* exp(-2.50 / 256) in Q16 */
@@ -4472,7 +4563,7 @@ static inline __attribute__((always_inline)) void fx_leak_eval_anchor_lut(
     *out_lb = (uint16_t)((lb > 4080u) ? 4080u : lb);
 }
 
-static __attribute__((noinline)) uint32_t fx_build_leak_eval_row_anchors(
+static __attribute__((noinline)) FX_COLD uint32_t fx_build_leak_eval_row_anchors(
     ZfLeakScratch *ls, uint32_t y_eval, uint32_t hm1,
     uint32_t gx_min, uint32_t gx_max, uint32_t a0, uint32_t a1,
     uint32_t tier_gain, uint32_t is_bw,
@@ -4676,7 +4767,7 @@ static __attribute__((noinline)) void fx_apply_leak_row_from_anchors(
     }
 }
 
-static void fx_build_leak_archetype(uint32_t leak_tier, uint32_t leak_seed,
+static FX_COLD void fx_build_leak_archetype(uint32_t leak_tier, uint32_t leak_seed,
                                     ZfLeakLobe *lobes, uint32_t *out_nlobe,
                                     uint32_t *out_pal, uint32_t *out_tier_gain)
 {
@@ -4824,7 +4915,7 @@ static void fx_build_lv_leak_update_roi(ZfLvLeakCache *lk, uint32_t w, uint32_t 
 
 /* Pre-bake 65x45 LiveView WYSIWYG light-leak cache ONCE per shutter press (~0.35 ms, 0.00 ms on
  * steady-state 60fps frames!), sharing 100% identical archetype lobes & spectral LUTs with 24MP Still! */
-static __attribute__((noinline)) void fx_build_lv_leak_cache(
+static __attribute__((noinline)) FX_COLD void fx_build_lv_leak_cache(
     ZfLvLeakCache *lk, uint32_t leak_tier, uint32_t leak_seed, uint32_t is_bw,
     uint32_t w, uint32_t h, ZfHdfScratch *sc)
 {
@@ -5789,7 +5880,7 @@ static __attribute__((noinline)) void fx_build_grain2d_h3_row(
 #endif
 }
 
-static __attribute__((noinline)) void fx_build_grain2d_stream(
+static __attribute__((noinline)) FX_COLD void fx_build_grain2d_stream(
     ZfGrain2dBank *gb, uint32_t grain_mode, uint32_t seed,
     uint32_t r_start, uint32_t w, int dual_scale, int do_uv)
 {
@@ -6340,34 +6431,128 @@ static __attribute__((noinline)) void fx_apply_still_mist_row_neon(
 
 static __attribute__((noinline)) void fx_build_still_hdf_energy_y1d(
     const uint8_t *y_buf, uint32_t w, uint32_t h, uint32_t ystride,
-    uint32_t gw, uint32_t gh, uint32_t cell_shift, const uint8_t *y1d, uint16_t *core)
+    uint32_t gw, uint32_t gh, uint32_t cell_shift, const uint8_t *y1d,
+    int8_t *dy64_scratch, uint16_t *core)
 {
     uint32_t cell_size = 1u << cell_shift;
     uint32_t y_step = (cell_shift == 3u) ? 2u : 4u;
-    uint32_t by, bx;
-    for (by = 0u; by < gh; ++by) {
-        uint32_t y0 = by << cell_shift;
-        uint32_t y1 = (y0 + cell_size < h) ? (y0 + cell_size) : h;
-        uint16_t *out_r = core + by * gw;
-        for (bx = 0u; bx < gw; ++bx) {
-            uint32_t x0 = bx << cell_shift;
-            uint32_t x1 = (x0 + cell_size < w) ? (x0 + cell_size) : w;
-            uint32_t yy, xx, sum = 0u, cnt = 0u;
-            for (yy = y0; yy < y1; yy += y_step) {
+    uint32_t full_gw = w >> cell_shift;
+    uint32_t full_gh = h >> cell_shift;
+    uint32_t norm_shift = (cell_shift == 5u) ? 1u : ((cell_shift == 4u) ? 3u : 4u);
+    const int8_t *dy64 = (const int8_t *)0;
+    uint32_t total = gw * gh;
+    uint32_t i, yy, xx, by, bx;
+
+    for (i = 0u; i < total; ++i) {
+        core[i] = 0u;
+    }
+    if (y1d && dy64_scratch) {
+        dy64 = fx_lv3d_build_dy1d_64(y1d, dy64_scratch) ? dy64_scratch : (const int8_t *)0;
+    }
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (cell_shift == 5u && (!y1d || dy64 != (const int8_t *)0)) {
+        const uint8x16_t v_thr = vdupq_n_u8(FX_HDF_THRESH);
+        if (dy64) {
+            const int8x16x4_t t64 = vld1q_s8_x4(dy64);
+            for (yy = 0u; yy < h; yy += y_step) {
                 const uint8_t *yr = y_buf + (uint64_t)yy * ystride;
-                for (xx = x0; xx < x1; xx += 2u) {
-                    uint32_t p = y1d ? (uint32_t)y1d[yr[xx]] : (uint32_t)yr[xx];
-                    if (p > FX_HDF_THRESH) {
-                        uint32_t d = p - FX_HDF_THRESH;
-                        uint32_t e = (d * d) >> 4;
-                        sum += (e > 255u) ? 255u : e;
-                    }
-                    cnt++;
+                uint16_t *out_r = core + (yy >> 5) * gw;
+                for (bx = 0u; bx < full_gw; ++bx) {
+                    uint8x16_t a = vld2q_u8(yr + (bx << 5)).val[0];
+                    a = vsqaddq_u8(a, vqtbl4q_s8(t64, vshrq_n_u8(a, 2)));
+                    out_r[bx] = (uint16_t)(out_r[bx] + vaddlvq_u8(fx_hdf_energy16_neon(a, v_thr)));
+                }
+                for (xx = full_gw << 5; xx < w; xx += 2u) {
+                    out_r[full_gw] = (uint16_t)(out_r[full_gw] + fx_hdf_energy_scalar(y1d[yr[xx]]));
                 }
             }
-            if (cnt == 0u) cnt = 1u;
-            {
-                uint32_t avg_q8 = (sum << 8) / cnt;
+        } else {
+            for (yy = 0u; yy < h; yy += y_step) {
+                const uint8_t *yr = y_buf + (uint64_t)yy * ystride;
+                uint16_t *out_r = core + (yy >> 5) * gw;
+                for (bx = 0u; bx < full_gw; ++bx) {
+                    uint8x16_t a = vld2q_u8(yr + (bx << 5)).val[0];
+                    out_r[bx] = (uint16_t)(out_r[bx] + vaddlvq_u8(fx_hdf_energy16_neon(a, v_thr)));
+                }
+                for (xx = full_gw << 5; xx < w; xx += 2u) {
+                    out_r[full_gw] = (uint16_t)(out_r[full_gw] + fx_hdf_energy_scalar(yr[xx]));
+                }
+            }
+        }
+    } else if (cell_shift == 4u && (!y1d || dy64 != (const int8_t *)0)) {
+        const uint8x16_t v_thr = vdupq_n_u8(FX_HDF_THRESH);
+        if (dy64) {
+            const int8x16x4_t t64 = vld1q_s8_x4(dy64);
+            for (yy = 0u; yy < h; yy += y_step) {
+                const uint8_t *yr = y_buf + (uint64_t)yy * ystride;
+                uint16_t *out_r = core + (yy >> 4) * gw;
+                for (bx = 0u; bx + 1u < full_gw; bx += 2u) {
+                    uint8x16_t a = vld2q_u8(yr + (bx << 4)).val[0];
+                    uint8x16_t e;
+                    a = vsqaddq_u8(a, vqtbl4q_s8(t64, vshrq_n_u8(a, 2)));
+                    e = fx_hdf_energy16_neon(a, v_thr);
+                    out_r[bx]      = (uint16_t)(out_r[bx]      + vaddlv_u8(vget_low_u8(e)));
+                    out_r[bx + 1u] = (uint16_t)(out_r[bx + 1u] + vaddlv_u8(vget_high_u8(e)));
+                }
+                for (xx = bx << 4; xx < w; xx += 2u) {
+                    out_r[xx >> 4] = (uint16_t)(out_r[xx >> 4] + fx_hdf_energy_scalar(y1d[yr[xx]]));
+                }
+            }
+        } else {
+            for (yy = 0u; yy < h; yy += y_step) {
+                const uint8_t *yr = y_buf + (uint64_t)yy * ystride;
+                uint16_t *out_r = core + (yy >> 4) * gw;
+                for (bx = 0u; bx + 1u < full_gw; bx += 2u) {
+                    uint8x16_t a = vld2q_u8(yr + (bx << 4)).val[0];
+                    uint8x16_t e = fx_hdf_energy16_neon(a, v_thr);
+                    out_r[bx]      = (uint16_t)(out_r[bx]      + vaddlv_u8(vget_low_u8(e)));
+                    out_r[bx + 1u] = (uint16_t)(out_r[bx + 1u] + vaddlv_u8(vget_high_u8(e)));
+                }
+                for (xx = bx << 4; xx < w; xx += 2u) {
+                    out_r[xx >> 4] = (uint16_t)(out_r[xx >> 4] + fx_hdf_energy_scalar(yr[xx]));
+                }
+            }
+        }
+    } else
+#endif
+    {
+        for (yy = 0u; yy < h; yy += y_step) {
+            const uint8_t *yr = y_buf + (uint64_t)yy * ystride;
+            uint16_t *out_r = core + (yy >> cell_shift) * gw;
+            for (xx = 0u; xx < w; xx += 2u) {
+                uint8_t p = y1d ? y1d[yr[xx]] : yr[xx];
+                out_r[xx >> cell_shift] = (uint16_t)(out_r[xx >> cell_shift] + fx_hdf_energy_scalar(p));
+            }
+        }
+    }
+
+    for (by = 0u; by < gh; ++by) {
+        uint16_t *out_r = core + by * gw;
+        if (by < full_gh) {
+            for (bx = 0u; bx < full_gw; ++bx) {
+                uint32_t avg_q8 = (uint32_t)out_r[bx] << norm_shift;
+                out_r[bx] = (uint16_t)((avg_q8 > 65280u) ? 65280u : avg_q8);
+            }
+            for (; bx < gw; ++bx) {
+                uint32_t x0 = bx << cell_shift;
+                uint32_t x1 = (x0 + cell_size < w) ? (x0 + cell_size) : w;
+                uint32_t ny = cell_size / y_step;
+                uint32_t nx = ((x1 - x0) + 1u) >> 1;
+                uint32_t cnt = ny * nx;
+                uint32_t avg_q8 = ((uint32_t)out_r[bx] << 8) / (cnt ? cnt : 1u);
+                out_r[bx] = (uint16_t)((avg_q8 > 65280u) ? 65280u : avg_q8);
+            }
+        } else {
+            uint32_t y0 = by << cell_shift;
+            uint32_t y1 = (y0 + cell_size < h) ? (y0 + cell_size) : h;
+            uint32_t ny = ((y1 - y0) + y_step - 1u) / y_step;
+            for (bx = 0u; bx < gw; ++bx) {
+                uint32_t x0 = bx << cell_shift;
+                uint32_t x1 = (x0 + cell_size < w) ? (x0 + cell_size) : w;
+                uint32_t nx = ((x1 - x0) + 1u) >> 1;
+                uint32_t cnt = ny * nx;
+                uint32_t avg_q8 = ((uint32_t)out_r[bx] << 8) / (cnt ? cnt : 1u);
                 out_r[bx] = (uint16_t)((avg_q8 > 65280u) ? 65280u : avg_q8);
             }
         }
@@ -6485,7 +6670,7 @@ static __attribute__((noinline)) void fx_apply_still_hdf_row_neon(
     }
 }
 
-static __attribute__((noinline)) int fx_build_still_leak_setup(
+static __attribute__((noinline)) FX_COLD int fx_build_still_leak_setup(
     ZfLeakScratch *ls, uint32_t w, uint32_t h, uint32_t leak_mode, uint32_t leak_seed,
     uint32_t *out_gx_min, uint32_t *out_gx_max, uint32_t *out_roi_x0, uint32_t *out_roi_x1,
     uint32_t *out_y_min, uint32_t *out_y_max, uint32_t *out_a0, uint32_t *out_a1,
@@ -6701,7 +6886,7 @@ static __attribute__((noinline)) void fx_apply_still_fused_24mp(
             (uint64_t)gw * gh > (uint64_t)FX_HDF_CORE_U16S) {
             use_hdf = 0;
         } else {
-            fx_build_still_hdf_energy_y1d(y_buf, w, h, ystride, gw, gh, cell_shift, y1d, fs->hdf.core);
+            fx_build_still_hdf_energy_y1d(y_buf, w, h, ystride, gw, gh, cell_shift, y1d, dy0, fs->hdf.core);
             fx_run_hdf_dual_iir_l1(fs->hdf.core, fs->hdf.wide, hdf_q4, gw, gh, hdf_tier, k_core, k_wide);
         }
     } else if (use_mist) {
@@ -6901,25 +7086,29 @@ void zf_photo_fx_apply_still_frame(const ZfStillFrameParams *p)
     }
 
     /* Sub-resolution or small-crop LUT path (reuses 33^3/17^3 8x2 NEON!) */
-    if (has_lut && p->fused_scratch && p->uv_buf && p->yuv_fmt == 0u) {
-        fx_apply_still_lut_subres(p);
-    }
-
-    /* Mode 0 / sub-res standalone FX (uses Opt-3+ 2D Coprime Grain + P2-9 + P2-10!) */
-    grain_do_uv = (grain_do_uv && ((p->fast_grain & 1u) == 0u)) ? 1 : 0;
-    need_upfront_y  = (use_mist || use_hdf || has_still_grain) ? 1 : 0;
-    need_upfront_uv = grain_do_uv;
-    if (need_upfront_y || need_upfront_uv) {
-        for (y = 0u; y < p->h; ++y) {
-            if (need_upfront_y) {
-                fx_dcache_inv_nodsb(p->y_buf + (uint64_t)y * p->ystride, p->w);
-            }
-            if (need_upfront_uv && (p->yuv_fmt == 0u || (y & 1u) == 0u)) {
-                uint32_t uv_y = (p->yuv_fmt == 1u) ? (y >> 1) : y;
-                fx_dcache_inv_nodsb(p->uv_buf + (uint64_t)uv_y * p->uvstride, p->w);
-            }
+    {
+        int subres_lut_ran = 0;
+        if (has_lut && p->fused_scratch && p->uv_buf && p->yuv_fmt == 0u) {
+            fx_apply_still_lut_subres(p);
+            subres_lut_ran = 1;
         }
-        fx_dsb_sy();
+
+        /* Mode 0 / sub-res standalone FX (uses Opt-3+ 2D Coprime Grain + P2-9 + P2-10!) */
+        grain_do_uv = (grain_do_uv && ((p->fast_grain & 1u) == 0u)) ? 1 : 0;
+        need_upfront_y  = (use_mist || use_hdf || has_still_grain) ? 1 : 0;
+        need_upfront_uv = grain_do_uv;
+        if ((need_upfront_y || need_upfront_uv) && (!subres_lut_ran || r_start != 0u || r_end != p->h)) {
+            for (y = 0u; y < p->h; ++y) {
+                if (need_upfront_y) {
+                    fx_dcache_inv_nodsb(p->y_buf + (uint64_t)y * p->ystride, p->w);
+                }
+                if (need_upfront_uv && (p->yuv_fmt == 0u || (y & 1u) == 0u)) {
+                    uint32_t uv_y = (p->yuv_fmt == 1u) ? (y >> 1) : y;
+                    fx_dcache_inv_nodsb(p->uv_buf + (uint64_t)uv_y * p->uvstride, p->w);
+                }
+            }
+            fx_dsb_sy();
+        }
     }
 
     /* 1. Optical Diffusion */
@@ -6955,7 +7144,7 @@ void zf_photo_fx_apply_still_frame(const ZfStillFrameParams *p)
                                       p->yuv_fmt, p->leak_mode, p->leak_seed, p->is_bw,
                                       leak_cflags, p->hdf_scratch);
             if (has_still_grain) y_dirty = 1;
-            if (p->w >= 2000u) {
+            if (p->w >= ZF_STILL_FULL_MIN_W) {
                 zf_lut_state()->still_leak_last_us = (uint32_t)((fx_kernel_cntvct() - lk_t0) / 24ull);
             }
         }
@@ -6995,7 +7184,7 @@ void zf_photo_fx_apply_still_frame(const ZfStillFrameParams *p)
             }
             fx_dsb_sy();
         }
-        if (p->w >= 2000u) {
+        if (p->w >= ZF_STILL_FULL_MIN_W) {
             zf_lut_state()->still_grain_last_us = (uint32_t)((fx_kernel_cntvct() - gr_t0) / 24ull);
         }
     }

@@ -84,10 +84,11 @@ def parse_elf64_rela_dyn(elf_bytes: bytes) -> tuple[list[tuple[int, int]], dict[
 
 def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version: int = 2, extra_cflags: list[str] | None = None) -> dict:
     xpack_bin = resolve_xpack_bin()
-    gcc = str(xpack_bin / "aarch64-none-elf-gcc.exe")
-    ld = str(xpack_bin / "aarch64-none-elf-ld.exe")
-    objdump = str(xpack_bin / "aarch64-none-elf-objdump.exe")
-    nm = str(xpack_bin / "aarch64-none-elf-nm.exe")
+    exe = ".exe" if (xpack_bin / "aarch64-none-elf-gcc.exe").is_file() else ""
+    gcc = str(xpack_bin / f"aarch64-none-elf-gcc{exe}")
+    ld = str(xpack_bin / f"aarch64-none-elf-ld{exe}")
+    objdump = str(xpack_bin / f"aarch64-none-elf-objdump{exe}")
+    nm = str(xpack_bin / f"aarch64-none-elf-nm{exe}")
 
     BUILD.mkdir(parents=True, exist_ok=True)
     cflags = [
@@ -105,6 +106,9 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
     ]
     fp_cflags = [c for c in cflags if c not in ("-mgeneral-regs-only", "-Oz")]
     fp_cflags.insert(1, "-O2")
+
+    fit_cflags = [c for c in cflags if c not in ("-mgeneral-regs-only", "-Oz")]
+    fit_cflags.insert(1, "-Os")
 
     scalar_o2_cflags = [c for c in cflags if c != "-Oz"]
     scalar_o2_cflags.insert(1, "-O2")
@@ -128,7 +132,7 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
         objs.append(str(obj))
     fit_src = CL_ROOT / "plugin/zf_mipu_fit.c"
     fit_obj = BUILD / "p_zf_mipu_fit.o"
-    run_tool([gcc, *fp_cflags, "-c", str(fit_src), "-o", str(fit_obj)], cwd=CL_ROOT)
+    run_tool([gcc, *fit_cflags, "-c", str(fit_src), "-o", str(fit_obj)], cwd=CL_ROOT)
     objs.append(str(fit_obj))
     fx_src = CL_ROOT / "plugin/zf_photo_fx_kernel.c"
     fx_obj = BUILD / "p_zf_photo_fx_kernel.o"
@@ -212,6 +216,7 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
         "zf_photo_fx_leak_set",
         "zf_photo_fx_date_set",
         "zf_still_grain_preempt_mode",
+        "zf_shutter_inject_sw2",
     }
     fp_allow = {
         "zf_mipu_fit_tramp",

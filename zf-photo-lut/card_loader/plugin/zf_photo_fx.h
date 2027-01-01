@@ -366,7 +366,8 @@ int zf_still_try_grade_fused(uint8_t *y_ptr, uint8_t *uv_ptr,
                              uint32_t r_start, uint32_t r_end,
                              uint32_t epoch, uint32_t lut_cfg,
                              const ZfStill33Lut *s33, uint32_t fast_8x2,
-                             uint64_t job_t0, uint32_t *out_post_fp);
+                             uint64_t job_t0, uint32_t pre_live_fp,
+                             uint32_t *out_post_fp);
 void zf_photo_fx_init(void);
 void zf_photo_fx_attach_gfx_hook(void);
 void zf_photo_fx_tick(void);

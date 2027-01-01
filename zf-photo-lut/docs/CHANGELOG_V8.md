@@ -2,6 +2,30 @@
 
 > 说明：本仓库仍处于持续优化开发当中，不保证没有 BUG。完整风险、功能互锁与真 3D 快门节奏提醒见根目录 [README.md](../../README.md)、[DISCLAIMER.md](../../DISCLAIMER.md) 与 [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md)。
 
+## V8.8.6 r5 (`ZFLUT-V8.8.6-FILM`, `PLUGIN_VER=886`)
+- **自适应 6 档连拍快门护栏（Release-Control 原生 SW2 抑制）**：
+  - 改用尼康原生释放任务队列（`0x40f9a10c` → `0x40fa1948` / `0x40fa19bc`，未占用 `bit 30 = 0x40000000`），替代早期 52B MCU 注入方案。
+  - 完整 6 档限速策略（Tier 1 HSFC 0 ms / Tier 2 无高负载 FX 不限 / Tier 3 Mode 0+颗粒 ≤4 FPS / Tier 4 Mode 0+柔光 ≤3 FPS / Tier 5a/5b 纯真 3D 或 Mode 0+双 FX ≤2 FPS / Tier 6 真 3D+柔光或颗粒锁单拍 `9999 ms`），并夹紧不加速更慢 `CL` 档位。
+  - **r5 修复 #1（防洪泛）**：150 ms 重发看门狗检查 Release-Control 任务队列计数 `0x0a03cd8c90 == 0`。
+  - **r5 修复 #2（竞态闭合）**：`zf_lut_on_raw_mcu` 与 `zf_lut_on_151_start` 添加 `__ATOMIC_SEQ_CST`（`dmb ish`）屏障及 post-SET `shutter_phys_sw2` 复查，抬手即补发 CLR。
+  - **r5 新增 #3**：真 3D 模式下变灰锁定尼康原生「包围曝光」（照片菜单第 40 行 `0x2b6e` / `pid 0x8d` `vtbl[3]` `0x0a028eb7d0`，同步覆盖我的菜单；不写相机属性）。
+- **离线验证**：`test_v886_r5_shutter_guard.c`（11/11 PASS）、`audit_v884.py`、`audit_v879_stack.py`、`run_asan_v881.py`、`test_v884_tone.py` 全部通过，`exec_bytes = 184,320 B`（`FREE_.text = 14,868 B`），完整互锁见 [FEATURE_INTERLOCKS_V886.md](FEATURE_INTERLOCKS_V886.md)。
+
+## V8.8.5 (`ZFLUT-V8.8.5-FILM`, `PLUGIN_VER=885`, 已真机验收)
+- **关键与隐性 Bug 修复**：
+  - 修复 `set_strength_locked()` 中旧 `zero_u32(cache, Z8_CACHE_WORDS)` 向 384 KiB 分配末尾写入 4 MiB 的越界风险，替换为 64B 头部失效 `invalidate_s33_cache()`；
+  - 将 `bake_lv3d_lut_locked` 纳入 `z8_ctl_reconfigure_begin..end` 写锁，并修正 `generation` 递增时机至 `acquire_writer()` 之后；
+  - 统一 `strength_pct < 100%` + `POST_GAMMA` 顺序，与 Mode 0/3 MIPU 一致；
+  - 新增扇区对齐 `read_exact_at()` 修复 SDHCI ADMA2 64B 缓存行伪共享导致的 `ZFLUT.CACHE` 读取失败。
+- **管线与体验优化**：Mode 0 + FX 改用 `fx_done` 判定队列深度；新增 `fx_recent_still_capture()` 避免即时回放态跳过后台 Still FX；消除回放退出 1 帧原图闪现；复用 `pre_live_fp` 消除冗余指纹采样。
+
+## V8.8.3 / V8.8.4（底图预设、影调微调与 .text 瘦身）
+- 新增内置底图优化校准预设（`zf_pc_recipes_c301.h`：Standard / Neutral / Flat）、Contrast / Saturation / Brightness 调节与全模式统一 `POST_GAMMA`（`zf_post_gamma_lut.h`：`0.75..1.25`）。
+- 实施 `.text` 安全瘦身，释放更多纯卡插件功能余量。
+
+## V8.7.5 – V8.8.2（24MP HDF/颗粒性能与稳定迭代）
+- 持续优化 24MP HDF 与胶片颗粒管线、消除实时取景 HDF 高光边缘 ±45° 条状感，收敛真 3D 快拍与冷启动时序稳定性。
+
 ## V8.7.4 (`ZFLUT-V8.7.4-FILM`, `PLUGIN_VER=874`)
 - **彻底消除小图标（`GRN`/`MIST`/`HDF`/`FILM`）闪烁并维持流畅取景**：
   - 新增单显示单元前缓冲 VSync 守卫 `zf_osd_badge_sync_unit(state, disp_base, draw)`（仅检查当前活动单元 LCD=`ZF_DISP1_BASE` / EVF=`ZF_DISP0_BASE`），将 `zf_osd_badge_sync_unit` 纳入 `build_plugin.py` `llsc_allow`（共用 WBWA `state->busy` 锁）。

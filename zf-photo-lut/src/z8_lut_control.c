@@ -190,18 +190,19 @@ void z8_ctl_disable(Z8LutControl *control)
 void z8_ctl_reconfigure_begin(Z8LutControl *control)
 {
     if (control) {
+        uint32_t next_gen;
         acquire_writer(&control->rw_lock);
+        next_gen = load_relaxed(&control->generation) + 1u;
+        if (!next_gen) {
+            next_gen = 1u;
+        }
+        store_release(&control->generation, next_gen);
     }
 }
 
 void z8_ctl_reconfigure_end(Z8LutControl *control)
 {
     if (control) {
-        uint32_t next_gen = load_relaxed(&control->generation) + 1u;
-        if (!next_gen) {
-            next_gen = 1u;
-        }
-        store_release(&control->generation, next_gen);
         store_release(&control->rw_lock, 0);
     }
 }

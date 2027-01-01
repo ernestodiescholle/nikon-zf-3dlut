@@ -13,8 +13,22 @@
 #define ZFLUT_MAX_PHOTO_ROWS      64u
 #define ZFLUT_PICKER_LEGACY_ROWS  37u
 #define ZFLUT_PICKER_MAX_ROWS     (ZFLUT_MAX_SLOTS + 7u) /* Off + 32 slots + 6 controls = 39 */
+#define ZFLUT_PICKER_MAX_ROWS_V8  (ZFLUT_MAX_SLOTS + 12u) /* Off + 32 slots + 11 controls = 44 */
+
+#define ZFLUT_PC_BASE_NEUTRAL     0u
+#define ZFLUT_PC_BASE_STANDARD    1u
+#define ZFLUT_PC_BASE_FLAT        2u
+#define ZFLUT_PC_BASE_COUNT       3u
+#define ZFLUT_POST_GAMMA_COUNT    11u
+#define ZFLUT_POST_GAMMA_DEFAULT  5u /* 1.00 */
+
+static inline uint32_t zf_pack_lut_cfg(uint32_t gen, uint32_t strength_pct, uint32_t post_gamma_idx)
+{
+    return (gen << 12) ^ ((post_gamma_idx & 0xfu) << 8) ^ (strength_pct & 0xffu);
+}
 #define ZFLUT_DEDUP_SLOTS         8u
 #define ZFLUT_DEDUP_PART_SLOTS    8u
+#define ZF_STILL_FULL_MIN_W       1952u /* Separates all 24 main crop sizes (min DX S = 1984px) from <=1620/1920px previews */
 #define ZFLUT_DEDUP_V845_SLOTS    16u /* [0..7] Full-Res (w>=2000), [8..15] Sub-Res (w<2000) */
 
 #define ZFLUT_LV_MODE_STD         0u /* Legacy alias: Dual-HW (MIPU_LV + MIPU Still) */
@@ -489,6 +503,34 @@ typedef struct {
     /* V8.6.9: Nikon native Film Grain (PID 0x79, item 0x2d52) vtbl[3] hook */
     uint32_t          pad_v869;
     uint64_t          orig_native_grain_avail_va;
+
+    /* V8.8.4: Route A (Stage-0 dynamic PC recipe) + Lightweight Route B (Post-LUT Midtone Gamma) */
+    uint8_t   pc_base_preset;       /* 0=Neutral, 1=Standard, 2=Flat */
+    int8_t    pc_contrast_q;        /* -12..+12 quarter-steps (-3.00..+3.00) */
+    int8_t    pc_sat_q;             /* -12..+12 quarter-steps (-3.00..+3.00) */
+    int8_t    pc_bright_q;          /* -6..+6 quarter-steps (-1.50..+1.50) */
+    uint8_t   post_gamma_idx;       /* 0..10 -> 0.75..1.25 (default 5 = 1.00) */
+    uint8_t   pc_recipe_active_idx; /* 0 or 1 ping-pong slot */
+    uint8_t   pad_v884[2];
+    uint8_t   pc_recipe_buf[2][344] __attribute__((aligned(64)));
+    uint64_t  picker_evgs_v8[ZFLUT_PICKER_MAX_ROWS_V8];
+    ZfMenuRow picker_rows_v8[ZFLUT_PICKER_MAX_ROWS_V8];
+    uint16_t  tone_utf16_zh[4][24]; /* [0]=Contrast, [1]=Sat, [2]=Bright, [3]=Midtone Gamma */
+    uint16_t  tone_utf16_en[4][24];
+
+    /* V8.8.6: Adaptive 6-tier continuous-shutter guardrail */
+    uint64_t  shutter_last_shot_ticks;
+    uint32_t  shutter_guard_cuts;
+    uint32_t  shutter_guard_pulses;
+    uint32_t  shutter_guard_last_policy;
+    uint32_t  shutter_guard_pad;
+    uint64_t  shutter_inh_post_ticks;
+    uint64_t  shutter_inh_set_ticks;
+    uint32_t  shutter_cb_set;
+    uint32_t  shutter_cb_clr;
+    uint32_t  shutter_cb_last_held;
+    uint64_t  orig_auto_bkt_avail_va;
+    uint8_t   shutter_inj_pkt[56] __attribute__((aligned(8))); /* unused in r4; kept for layout stability */
 } ZfPluginState;
 
 _Static_assert(__builtin_offsetof(ZfPluginState, slots) == 0x260u, "slots offset mismatch");
@@ -559,6 +601,14 @@ typedef struct {
     volatile uint32_t burst_cache_fallback_hits;
     volatile uint32_t dedup_wait_hits;
     volatile uint32_t still_part_in_flight[2]; /* [0]=Full-Res >=2000, [1]=Sub-Res <2000 active workers */
+
+    /* V8.8.6: Adaptive 6-tier continuous-shutter guardrail (WBWA atomics) */
+    volatile uint32_t shutter_inh_seq;
+    volatile uint32_t shutter_phys_sw2;
+    volatile uint32_t shutter_gate_active;
+    volatile uint32_t shutter_inh_want;
+    volatile uint32_t shutter_inh_applied;
+    volatile uint32_t shutter_inh_dirty;
 } ZfPluginSync;
 
 _Static_assert(sizeof(ZfPluginSync) <= 512u, "ZfPluginSync exceeds 512B WBWA cave");
@@ -581,6 +631,11 @@ uint32_t zf_lut_scan_cards(void);
 int32_t zf_lut_select_slot(uint32_t slot_1based);
 void zf_lut_set_strength(uint32_t pct);
 void zf_lut_cycle_strength_menu(void);
+void zf_lut_cycle_pc_base(void);
+void zf_lut_cycle_pc_contrast(void);
+void zf_lut_cycle_pc_sat(void);
+void zf_lut_cycle_pc_bright(void);
+void zf_lut_cycle_post_gamma(void);
 void zf_lut_cycle_shortcut_mode(void);
 void zf_lut_toggle_lv_mode(void);
 void zf_lut_toggle_cfg_readonly(void);
