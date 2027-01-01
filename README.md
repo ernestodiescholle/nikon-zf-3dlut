@@ -8,6 +8,9 @@
 
 > **说明**：本仓库为**纯脱敏源码发布版**，**不包含**任何预编译 `.BIN` 插件、Nikon 原厂固件、NOR 备份、密钥、个人样张或商业 LUT 文件。如需使用，请按下方说明自行从源码编译。
 
+> [!NOTE]
+> **English Guide (Stock C 3.01, Look Tuning, `.rcp` Recipes & Recovery):** See **[zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md](zf-photo-lut/docs/LOOK_TUNING_AND_STOCK_C301_GUIDE.md)** for full English build/install steps, Stock C 3.01 bugfixes, the Fujifilm-style `Look Tuning` submenu and `.rcp` recipe format, safety disclaimers, and how to return 100% to stock firmware.
+
 ---
 
 ## 1. 当前版本与核心功能（`ZFLUT-V8.4.9-FILM` / ABI v3）
