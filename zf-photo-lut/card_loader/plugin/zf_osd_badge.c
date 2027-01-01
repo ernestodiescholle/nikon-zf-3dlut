@@ -429,11 +429,15 @@ static void hud_paint_one(volatile ZfLiveHudOsdState *hs, const ZfOsdBadgeSurfac
             volatile uint8_t *rt = s->alpha + (uint64_t)bar_y * s->astride + bar_x;
             volatile uint8_t *rm = s->alpha + (uint64_t)(bar_y + (bar_h >> 1)) * s->astride + bar_x;
             volatile uint8_t *rb = s->alpha + (uint64_t)(bar_y + bar_h - 1u) * s->astride + bar_x;
+            /* A refreshed color buffer can retain the previous alpha tags.
+             * Check the amber edge as well before skipping a redraw. */
+            volatile uint8_t *edge = s->color + (uint64_t)bar_y * s->stride + 2u * bar_x;
+            badge_dcache_civac_nodsb((const void *)edge, 1u);
             badge_dcache_civac_nodsb((const void *)rt, bar_w);
             badge_dcache_civac_nodsb((const void *)rm, bar_w);
             badge_dcache_civac_nodsb((const void *)rb, bar_w);
             __asm__ volatile("dsb sy" ::: "memory");
-            if (rt[0] == tag && rt[bar_w - 1u] == tag &&
+            if (edge[0] == 212u && rt[0] == tag && rt[bar_w - 1u] == tag &&
                 rm[bar_w >> 2] == tag && rm[bar_w >> 1] == tag &&
                 rm[bar_w - (bar_w >> 2)] == tag &&
                 rb[0] == tag && rb[bar_w - 1u] == tag) {

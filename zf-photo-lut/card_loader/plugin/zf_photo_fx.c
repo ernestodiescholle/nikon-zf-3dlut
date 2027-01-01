@@ -1068,7 +1068,11 @@ static int fx_build_live_hud_draw(ZfLiveHudDraw *hd, char *text_buf, uint32_t ca
     uint32_t ui_page = fx_ui_page_id_lockfree();
     int open = zf_lut_get_live_hud_info(&gen, text_buf, cap);
     if (open < 0) return 0;
-    if (open && disp <= 1u && ui_page == 5u && !fx_is_hsfc_active() && fx_shoot_mode() != 1u) {
+    if (open && disp <= 1u && (ui_page == 5u || ui_page == 0xffffu) &&
+        !fx_is_hsfc_active() && fx_shoot_mode() != 1u) {
+        /* An unreadable page is not a request to erase the bar.
+         * Retry on the next snapshot; explicit close still wins. */
+        if (ui_page == 0xffffu) return 0;
         hd->visible = 1u;
         hd->gen     = gen;
         hd->text    = text_buf;
