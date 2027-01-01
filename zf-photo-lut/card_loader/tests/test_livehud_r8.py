@@ -26,18 +26,23 @@ int main(void) {
     s->cfg_loaded=1;
     for(unsigned m=0;m<ZF_PHOTO_FX_MIST_COUNT;m++){
         f.mist_mode=m;
-        int black=m>=4 && m<=6;
+        int pause=m>=1 && m<=6; /* White and Black Mist, excluding HDF */
         s->live_hud_open=0;
         assert(fx_lv_any_active(&f)==(m!=0));
         s->live_hud_open=1;
-        assert(fx_lv_any_active(&f)==(m!=0 && !black));
-        assert(fx_lv_preview_mist(&f)==(black ? 0 : m));
+        assert(fx_lv_any_active(&f)==(m!=0 && !pause));
+        assert(fx_lv_preview_mist(&f)==(pause ? 0 : m));
         lut3d=1;
         assert(fx_lv_any_active(&f));
         lut3d=0; f.leak_mode=1;
         assert(fx_lv_any_active(&f));
         f.leak_mode=0;
         assert(f.mist_mode==m);
+        s->live_hud_open=0;
+        assert(fx_lv_preview_mist(&f)==m);
+        s->live_hud_open=1;
+        f.mist_mode=ZF_PHOTO_FX_MIST_WHITE_50;
+        assert(!fx_lv_preview_mist(&f));
         f.mist_mode=ZF_PHOTO_FX_MIST_BLACK_35;
         assert(!fx_lv_preview_mist(&f));
         s->live_hud_open=0;

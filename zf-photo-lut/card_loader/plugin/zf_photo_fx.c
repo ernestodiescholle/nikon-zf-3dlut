@@ -357,7 +357,7 @@ static inline uint32_t fx_effective_lv_leak_tier(uint32_t leak_mode)
 static uint32_t fx_lv_preview_mist(volatile const ZfPhotoFxState *st)
 {
     uint32_t mode = st->mist_mode;
-    if (mode >= ZF_PHOTO_FX_MIST_BLACK_20 && mode <= ZF_PHOTO_FX_MIST_BLACK_50 &&
+    if (mode >= ZF_PHOTO_FX_MIST_WHITE_20 && mode <= ZF_PHOTO_FX_MIST_BLACK_50 &&
         __atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE))
         return ZF_PHOTO_FX_MIST_OFF;
     return mode;
