@@ -2085,6 +2085,12 @@ void zf_photo_fx_tick(void)
             /* Retire a tracked FX badge on the same pass, under the same lock. */
             const ZfOsdBadgeDraw hide = {0};
             const ZfOsdBadgeDraw *cleanup = hud_draw.visible ? &hide : 0;
+            /* Mist can delay the task past an OSD submission. Include queued
+             * planes in the task pass, keeping all drawing out of the ISRs. */
+            if (hud_draw.visible && st->mist_mode != ZF_PHOTO_FX_MIST_OFF) {
+                zf_osd_badge_sync(&st->badge, &hide, &st->live_hud_osd, &hud_draw);
+                return;
+            }
             /* Probe both rotating front planes each task tick. hud_paint_one
              * skips intact planes. Never dispatch HUD work from VSync/GFX. */
             zf_osd_badge_sync_unit(&st->badge, ZF_DISP1_BASE, cleanup,

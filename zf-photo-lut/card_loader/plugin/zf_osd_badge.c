@@ -852,7 +852,13 @@ static void badge_sync_locked(volatile ZfOsdBadgeState *state,
         return;
     }
     (void)badge_paint_pending_queues(state, hud_st, draw, hud_draw, min_w, min_h, seen, &seen_cnt, 6u);
-    (void)badge_paint_committed_tbl(state, hud_st, draw, hud_draw, min_w, min_h, seen, &seen_cnt, 6u);
+    if (hud_st && hud_draw && hud_draw->visible) {
+        /* Only queued requests and current front buffers have explicit HUD
+         * planes. Avoid inferring alpha addresses from the committed table. */
+        zf_lut_state()->hud_cleanup_ticks = 0u;
+    } else {
+        (void)badge_paint_committed_tbl(state, hud_st, draw, hud_draw, min_w, min_h, seen, &seen_cnt, 6u);
+    }
     if (badge_acquire_unit(ZF_DISP1_BASE, &s, min_w, min_h, need_hud)) {
         (void)badge_paint_surface_seen(state, hud_st, &s, draw, hud_draw, seen, &seen_cnt, 6u);
     }
