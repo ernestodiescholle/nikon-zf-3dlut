@@ -2277,6 +2277,24 @@ static void mipu_cache_store_locked(ZfPluginState *st, uint32_t slot_1based,
             }
         }
     }
+    /* On a full cache prefer the oldest redundant variant. Protect the
+     * newest grade per LUT even when a single slider generates 40+ fits.
+     * Bounded scan on worker misses only. Fall back to LRU for unique paths. */
+    if (!found_free && !exact_hit) {
+        uint32_t oldest = 0xffffffffu;
+        for (i = 0u; i < ZFLUT_GRADE_CACHE_SLOTS; ++i) {
+            const ZfMipuGradeCacheEntry *e = &g_mipu_grade_cache[i];
+            if (e->lru_stamp >= oldest) continue;
+            for (uint32_t j = 0u; j < ZFLUT_GRADE_CACHE_SLOTS; ++j) {
+                const ZfMipuGradeCacheEntry *other = &g_mipu_grade_cache[j];
+                if (other->path_crc == e->path_crc && other->lru_stamp > e->lru_stamp) {
+                    victim = i;
+                    oldest = e->lru_stamp;
+                    break;
+                }
+            }
+        }
+    }
     {
         ZfMipuGradeCacheEntry *dst = &g_mipu_grade_cache[victim];
         int changed = (!exact_hit) || (dst->loaded_grid != loaded_grid);
@@ -4779,6 +4797,11 @@ static void ZF_COLD format_live_hud_text(ZfPluginState *st)
     if (locked) unlock_loader(st);
     if (p >= cap) p = cap - 1u;
     buf[p] = '\0';
+
+    /* A completed batch often confirms the exact preview already visible.
+     * Preserve its generation to avoid repainting every rotating plane. */
+    for (i = 0u; i <= p && buf[i] == st->live_hud_text[i]; ++i) {}
+    if (i > p) return;
 
     /* LV is the sole publisher. Odd sequences denote an incomplete copy. */
     uint32_t seq = st->live_hud_gen;

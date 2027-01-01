@@ -986,9 +986,20 @@ static int fx_wb_quick_overlay_active(void)
     return (*(const volatile uint8_t *)(uintptr_t)ZF_WB_QUICK_OVL_VA != 0u) ? 1 : 0;
 }
 
+/* R5: give the task-owned HUD priority without changing the FX pipeline.
+ * ISR callbacks still latch frames and chain Nikon's original callbacks. */
+static inline int fx_hud_priority(void)
+{
+    return __atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE) != 0u;
+}
+
 static void fx_build_badge_draw(volatile ZfPhotoFxState *st, ZfOsdBadgeDraw *draw)
 {
     uint8_t badge = 0u;
+    if (fx_hud_priority()) {
+        *draw = (ZfOsdBadgeDraw){0};
+        return;
+    }
     uint32_t disp = fx_disp_state();
     uint32_t ui_page = fx_ui_page_id_lockfree();
     int pc_vis = fx_pc_hud_slot_visible();
@@ -1072,6 +1083,7 @@ static int fx_build_live_hud_draw(ZfLiveHudDraw *hd, char *text_buf, uint32_t ca
 
 static int fx_badge_active_or_tracked(volatile const ZfPhotoFxState *st)
 {
+    if (fx_hud_priority()) return 0;
     uint32_t eff_grain = (st->grain_mode != 0u && zf_photo_fx_native_grain_active() == 0u)
         ? st->grain_mode : 0u;
     return (st->mist_mode != 0u || eff_grain != 0u ||
@@ -1104,6 +1116,7 @@ static void fx_update_badge(volatile ZfPhotoFxState *st, int force)
 {
     ZfOsdBadgeDraw draw;
     (void)force;
+    if (fx_hud_priority()) return;
     fx_build_badge_draw(st, &draw);
     st->last_badge_tag = (uint32_t)draw.tag_id;
     zf_osd_badge_sync(&st->badge, &draw, (volatile ZfLiveHudOsdState *)0, (const ZfLiveHudDraw *)0);
@@ -2065,11 +2078,14 @@ void zf_photo_fx_tick(void)
             ZfLiveHudDraw hud_draw;
             char hud_text[48];
             if (!fx_build_live_hud_draw(&hud_draw, hud_text, (uint32_t)sizeof(hud_text))) return;
+            /* Retire a tracked FX badge on the same pass, under the same lock. */
+            const ZfOsdBadgeDraw hide = {0};
+            const ZfOsdBadgeDraw *cleanup = hud_draw.visible ? &hide : 0;
             /* Probe both rotating front planes each task tick. hud_paint_one
              * skips intact planes. Never dispatch HUD work from VSync/GFX. */
-            zf_osd_badge_sync_unit(&st->badge, ZF_DISP1_BASE, (const ZfOsdBadgeDraw *)0,
+            zf_osd_badge_sync_unit(&st->badge, ZF_DISP1_BASE, cleanup,
                                    &st->live_hud_osd, &hud_draw);
-            zf_osd_badge_sync_unit(&st->badge, ZF_DISP0_BASE, (const ZfOsdBadgeDraw *)0,
+            zf_osd_badge_sync_unit(&st->badge, ZF_DISP0_BASE, cleanup,
                                    &st->live_hud_osd, &hud_draw);
         }
     }

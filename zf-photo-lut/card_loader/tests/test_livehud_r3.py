@@ -129,6 +129,7 @@ int main(void){
   st->live_hud_open=1;st->live_hud_row=1;
   queue_edit(st,35,-10);format_live_hud_text(st);char buf[48];uint32_t gen;
   assert(zf_lut_get_live_hud_info(&gen,buf,48)==1);assert(!strcmp(buf,"2/9 STRENGTH: < 90% >"));
+  sy->hud_dirty=1;format_live_hud_text(st);assert(st->live_hud_gen==gen*2u);
   st->live_hud_gen++;assert(zf_lut_get_live_hud_info(&gen,buf,48)==-1);st->live_hud_gen++;
   ticks+=199;TICK();assert(!sy->control_job);
   ticks++;sy->still_in_flight=1;TICK();assert(!sy->control_job);
