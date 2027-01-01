@@ -175,6 +175,7 @@ def build_plugin(plugin_version: int, build_tag: str, out_bin: Path, abi_version
         "zf_lut_sync_pc_exclusivity",
         "dedup_try_claim",
         "zf_lut_on_151_start",
+        "zf_record_still_capture_start",
         "zf_lut_on_jpeg_encode",
         "zf_still_burst_tier",
         "zf_still_try_grade_lv3d",

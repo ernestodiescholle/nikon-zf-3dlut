@@ -553,6 +553,8 @@ static inline ZfPluginSync *zf_sync(void)
 
 /* Plugin internal exports */
 void zf_lut_on_151_start(const void *engine);
+void zf_record_still_capture_start(void);
+void zf_record_still_capture_start(void);
 void zf_lut_on_jpeg_encode(const void *local_desc);
 uint32_t zf_still_burst_tier(uint32_t w, uint32_t is_fx_stage);
 uint32_t zf_still_grain_preempt_mode(uint32_t w);

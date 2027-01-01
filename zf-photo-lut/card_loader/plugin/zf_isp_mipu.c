@@ -1462,6 +1462,10 @@ void zf_mipu_on_before(uint32_t slot, uint64_t *regs)
     case ZF_MIPU_SLOT_STILL_BE_S0: {
         int is_fe = (slot == ZF_MIPU_SLOT_STILL_FE_S0);
         volatile uint32_t *ok_p = is_fe ? &st->still_fe_s0_ok : &st->still_s0_ok;
+        if (!is_fe) {
+            /* Genuine Still backend capture (fires once per real photo, never on LV magnifier zoom!) */
+            zf_record_still_capture_start();
+        }
         regs[4] = 0ull; regs[5] = 0ull;
         st->still_s0_r = 0ull;
         st->still_s0_m = 0ull;

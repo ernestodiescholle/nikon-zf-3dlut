@@ -3832,6 +3832,30 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
 
 /* ---------------- Hook 1: engine151 still start ---------------- */
 
+void zf_record_still_capture_start(void)
+{
+    ZfPluginState *st = zf_lut_state();
+    ZfPluginSync *sy = zf_sync();
+    uint64_t now = read_cntvct_el0();
+    uint32_t prev_seq = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
+    uint64_t prev_ts  = (prev_seq > 0u)
+        ? __atomic_load_n(&st->still_151_ticks[(prev_seq - 1u) & 3u], __ATOMIC_ACQUIRE)
+        : 0ull;
+    uint32_t new_seq = __atomic_fetch_add(&sy->still_151_seq, 1u, __ATOMIC_ACQ_REL) + 1u;
+    uint32_t ep;
+    __atomic_store_n(&st->still_151_ticks[(new_seq - 1u) & 3u], now, __ATOMIC_RELEASE);
+    if (prev_ts == 0ull || (now >= prev_ts && (now - prev_ts) > 60000000ull)) {
+        /* >2,500 ms idle gap: auto-heal any prior RAW-only or skipped shots */
+        __atomic_store_n(&sy->still_lut_done,    new_seq - 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sy->still_fx_done,     new_seq - 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sy->still_lut_done_ep, 0u,           __ATOMIC_RELEASE);
+        __atomic_store_n(&sy->still_fx_done_ep,  0u,           __ATOMIC_RELEASE);
+    }
+    ep = __atomic_fetch_add(&sy->capture_epoch, 1u, __ATOMIC_ACQ_REL) + 1u;
+    __atomic_store_n(&st->shutter_quiet_frames, 90u, __ATOMIC_RELEASE);
+    st->capture_epoch = ep;
+}
+
 void zf_lut_on_151_start(const void *engine)
 {
     ZfPluginState *st = zf_lut_state();
@@ -3843,25 +3867,9 @@ void zf_lut_on_151_start(const void *engine)
     }
     base = *(const uint64_t *)((const uint8_t *)engine + 8u);
     if (base == ZF_ENGINE151_STILL_BASE) {
-        ZfPluginSync *sy = zf_sync();
-        uint64_t now = read_cntvct_el0();
-        uint32_t prev_seq = __atomic_load_n(&sy->still_151_seq, __ATOMIC_ACQUIRE);
-        uint64_t prev_ts  = (prev_seq > 0u)
-            ? __atomic_load_n(&st->still_151_ticks[(prev_seq - 1u) & 3u], __ATOMIC_ACQUIRE)
-            : 0ull;
-        uint32_t new_seq = __atomic_fetch_add(&sy->still_151_seq, 1u, __ATOMIC_ACQ_REL) + 1u;
-        uint32_t ep;
-        __atomic_store_n(&st->still_151_ticks[(new_seq - 1u) & 3u], now, __ATOMIC_RELEASE);
-        if (prev_ts == 0ull || (now >= prev_ts && (now - prev_ts) > 60000000ull)) {
-            /* >2,500 ms idle gap: auto-heal any prior RAW-only or skipped shots */
-            __atomic_store_n(&sy->still_lut_done,    new_seq - 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sy->still_fx_done,     new_seq - 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sy->still_lut_done_ep, 0u,           __ATOMIC_RELEASE);
-            __atomic_store_n(&sy->still_fx_done_ep,  0u,           __ATOMIC_RELEASE);
-        }
-        ep = __atomic_fetch_add(&sy->capture_epoch, 1u, __ATOMIC_ACQ_REL) + 1u;
-        __atomic_store_n(&st->shutter_quiet_frames, 90u, __ATOMIC_RELEASE);
-        st->capture_epoch = ep;
+        /* LiveView Magnifier Zoom ('+'/'-') runs engine151 at 30-60 fps; count hits here only.
+         * Real per-photo burst/epoch bookkeeping runs in zf_record_still_capture_start() from
+         * ZF_MIPU_SLOT_STILL_BE_S0 (fires strictly once per genuine still capture). */
         st->hits_151_still = st->hits_151_still + 1u;
     } else {
         st->hits_151_other = st->hits_151_other + 1u;

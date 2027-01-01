@@ -1730,7 +1730,30 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
     }
 
     disp = fx_disp_state();
-    if (fx_shoot_mode() == 1u || disp == 2u || disp == 3u) return;
+    if (fx_shoot_mode() == 1u) return;
+    if (disp == 2u || disp == 3u) {
+        /* CH2 +0x30C (ZF_DISP_VA_STATE_VA) also becomes 2/3 during LiveView Magnifier Zoom
+         * ('+'/'-' manual focus loupe) and can remain latched until a Menu/Playback round-trip.
+         * Only bypass as Menu/Playback when NOT in LiveView (ui_page == 5) AND no Still
+         * capture (engine151) fired within the last 5 seconds. */
+        uint32_t ui_page = fx_ui_page_id_lockfree();
+        int recent_still = 0;
+        if (ui_page != 5u) {
+            const ZfPluginState *ps_chk = zf_lut_state();
+            uint64_t now_chk = fx_read_cntvct();
+            uint32_t k;
+            for (k = 0u; k < 4u; ++k) {
+                uint64_t ts = __atomic_load_n(&ps_chk->still_151_ticks[k], __ATOMIC_ACQUIRE);
+                if (ts != 0ull && now_chk >= ts && (now_chk - ts) <= 120000000ull) {
+                    recent_still = 1;
+                    break;
+                }
+            }
+        }
+        if (ui_page != 5u && !recent_still) {
+            return;
+        }
+    }
     if (fx_is_hsfc_active()) {
         st->hsfc_bypasses = st->hsfc_bypasses + 1u;
         return;
@@ -1823,7 +1846,9 @@ void zf_photo_fx_pre_jpeg(uint64_t *regs)
         }
         now_fx  = fx_read_cntvct();
         prev_t0 = __atomic_load_n(&sy->still_job_t0[part], __ATOMIC_ACQUIRE);
-        if (prev_t0 == 0ull || now_fx < prev_t0 || (now_fx - prev_t0) > 60000000ull) {
+        if ((__atomic_load_n(&ps->lv_mode, __ATOMIC_ACQUIRE) == ZFLUT_MODE_DUAL_HW &&
+             __atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) == 0u) ||
+            prev_t0 == 0ull || now_fx < prev_t0 || (now_fx - prev_t0) > 60000000ull) {
             __atomic_store_n(&sy->still_job_t0[part], now_fx, __ATOMIC_RELEASE);
         }
 
