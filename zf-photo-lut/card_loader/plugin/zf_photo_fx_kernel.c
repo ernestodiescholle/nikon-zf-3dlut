@@ -5159,10 +5159,21 @@ static __attribute__((noinline)) void fx_apply_still_light_leak(
         fx_dsb_sy();
     }
 
+    /* Zero full 128-node row buffers so 4-tap cubic B-spline reads at rounded ROI boundaries
+     * (ix < gx_min or ix + 3 > gx_max) NEVER sample stale ZfHdfScratch garbage as a vertical stripe! */
+    for (gx = 0u; gx < FX_LEAK_GW; ++gx) {
+        ls->row_m[gx] = 0u;
+        ls->row_s[gx] = 0u;
+    }
+
     hm1    = (h > 1u) ? (h - 1u) : 1u;
     a0     = (roi_x0 & ~1u) >> 3;
     a1     = ((roi_x1 + 15u) >> 3) + 1u;
-    if (a1 >= FX_LEAK_MAX_ANC) a1 = FX_LEAK_MAX_ANC - 1u;
+    {
+        uint32_t max_anc = (w >> 3) + 1u;
+        if (max_anc >= FX_LEAK_MAX_ANC) max_anc = FX_LEAK_MAX_ANC - 1u;
+        if (a1 > max_anc) a1 = max_anc;
+    }
     step   = (h >= 2000u) ? 8u : ((h >= 1000u) ? 4u : 1u);
 
     p0_ly  = ls->anc0_ly; p0_cb = ls->anc0_cb; p0_cr = ls->anc0_cr;
