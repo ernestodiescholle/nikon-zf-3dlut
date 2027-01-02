@@ -64,6 +64,10 @@ DCIM/
 *.log
 *.CFG
 *.cfg
+!presets/
+!presets/LUT/
+!presets/LUT/*.z8c
+!presets/LUT/*.RCP
 
 # Python / OS / Editor junk
 __pycache__/

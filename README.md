@@ -7,7 +7,7 @@
 > **Read this first:** This is an **unofficial, experimental open-source project**, not affiliated with Nikon. Everything is provided **"AS IS"** under **`GPL-3.0-only`** with no warranty. Custom firmware code can cause freezes, data loss, voided warranty, or bricking — **never test on important shoots.** See [DISCLAIMER.md](DISCLAIMER.md) before touching your camera.
 >
 > - **Supported camera & firmware:** **Nikon Z f on Stock C 3.01 (`Ver.03.01.00`) ONLY.** Do not flash onto any other firmware version.
-> - **Source code only:** No prebuilt `.BIN` plugins, Nikon firmware images, NOR backups, keys, personal photos, or commercial LUTs are included in this repo.
+> - **Source code + original presets:** No prebuilt `.BIN` plugins, Nikon firmware images, NOR backups, keys, personal photos, or third-party/commercial LUTs are included in this repo. (23 original community `.z8c` LUTs & `.RCP` recipes are included in [`presets/LUT/`](presets/LUT/).)
 
 ---
 
@@ -118,6 +118,7 @@ SDCARD/
     └── 01_MyLook.RCP      # optional recipe file for that LUT
 ```
 
+- **Ready-to-use presets:** Copy all 23 original `.z8c` LUTs and matching `.RCP` recipes (with `WB_K` Kelvin values) from [`presets/LUT/`](presets/LUT/) directly into `SDCARD/LUT/` — see [presets/README.md](presets/README.md) for the full list.
 - **Convert `.cube` → `.z8c`** (faster loading) using `zf-photo-lut/tools/pack_cube.py`.
 - **Filename rules:** Use plain **ASCII** only, stem **≤ 20 characters**, and avoid lowercase **`j`** in custom menu labels (that glyph is missing in the Z f ROM font — use `J`).
 - **On macOS**, delete hidden `._*` AppleDouble files before ejecting:
