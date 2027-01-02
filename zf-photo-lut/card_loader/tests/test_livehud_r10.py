@@ -42,8 +42,8 @@ int main(void) {
         sync_state.lv3d_ready=m!=0;
         for(unsigned i=0;i<241;i++){
             s->live_hud_open=i%2;
-            assert(fx_lv3d_active_now()==(m==1 && !(i%2)));
-            assert(mipu_grade_active_now(&hw,0)==(m==0 || m==3 || (m==1 && i%2)));
+            assert(fx_lv3d_active_now()==(m==1));
+            assert(mipu_grade_active_now(&hw,0)==(m==0 || m==3));
             assert(mipu_grade_active_now(&hw,1)==(m==0));
             assert(s->lv_mode==m && sync_state.lv3d_ready==(m!=0));
             sync_state.ab_compare_held=1;

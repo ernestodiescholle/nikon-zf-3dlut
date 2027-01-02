@@ -562,11 +562,7 @@ static inline int mipu_grade_active_now(volatile const ZfMipuRam *st, int is_sti
     if ((st->grade_slots[idx].flags & ZF_MIPU_GRADE_VALID) == 0u) {
         return 0;
     }
-    /* Mode 1 normally uses only Stage 0. While Fn is open, use the
-     * prepared hardware grade for preview only, leaving still policy intact. */
-    if (!is_still && st->lv_enable != ZF_MIPU_LV_EN_GRADE &&
-        !(st->lv_enable == ZF_MIPU_LV_EN_S0_ONLY &&
-          __atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE))) {
+    if (!is_still && st->lv_enable != ZF_MIPU_LV_EN_GRADE) {
         return 0;
     }
     if (is_still &&

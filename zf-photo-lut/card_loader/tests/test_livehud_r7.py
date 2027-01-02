@@ -45,6 +45,9 @@ int main(void) {
     printf("Black Mist 1: %u queue scans in 120 ticks\\n",queued);
     fflush(stdout);
     assert(queued==120);
+    fx.mist_mode=0; sync_state.lv3d_active=1;
+    for(unsigned i=0;i<120;i++) tick(&fx);
+    assert(queued==240 && front==482 && !sync_state.badge_busy);
     visible=0; s->live_hud_open=0;
     fx.live_hud_osd.planes[0]=1;
     for(unsigned i=0;i<12;i++) tick(&fx);

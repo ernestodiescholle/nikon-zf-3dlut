@@ -654,9 +654,7 @@ void zf_lut_ensure_defaults(void)
 
 static inline int lv_mode_needs_mipu_grade(uint32_t lv_mode)
 {
-    /* Mode 1 also prepares a cached grade for the temporary Fn preview. */
     return (lv_mode == ZFLUT_MODE_DUAL_HW ||
-            lv_mode == ZFLUT_MODE_HW_LV_3DLUT_STILL ||
             lv_mode == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) ? 1 : 0;
 }
 
@@ -2623,7 +2621,7 @@ static int32_t ZF_COLD select_slot_batch_locked(ZfPluginState *st, uint32_t slot
             fit_mipu_grade_locked(st, cube, new_buf, st->strength_pct);
             mipu_cache_store_locked(st, slot_1based, st->strength_pct, cube->grid, &g_mipu_grade);
         } else {
-            /* Mode 2 has no graded preview. */
+            /* Mode 1/2: skip 370 ms OKLab MIPU fit; Mode 1 bakes 17^3 LV3D table in ~3 ms! */
             g_mipu_grade.flags = 0u;
             st->mipu_fit_last_cycles = 0ull;
         }
@@ -4423,7 +4421,7 @@ static void set_strength_locked(ZfPluginState *st, uint32_t pct)
         z8_ctl_reconfigure_end(&zf_sync()->ctl);
     } else if (!lv_mode_needs_mipu_grade(st->lv_mode) &&
                st->owned_buf_ptr && st->cube_buf_slot == st->active_slot) {
-        /* Mode 2 has no graded preview. */
+        /* Mode 1/2: zero 370 ms OKLab fit; Mode 1 bakes 17^3 LV3D table in ~3 ms! */
         uint32_t hit_grid = 0u;
         const ZfMipuGrade *hit = mipu_cache_lookup_locked(st, st->active_slot, pct, &hit_grid);
         if (hit) {
@@ -4624,7 +4622,7 @@ void zf_lut_toggle_lv_mode(void)
                     sync_mipu_from_state(st);
                 }
             } else {
-                if (lv_mode_needs_mipu_grade(next)) {
+                if (next == ZFLUT_MODE_HW_LV_ONLY_3DLUT_STILL) {
                     uint32_t hit_grid = 0u;
                     const ZfMipuGrade *hit = mipu_cache_lookup_locked(st, st->active_slot, st->strength_pct, &hit_grid);
                     if (hit) {

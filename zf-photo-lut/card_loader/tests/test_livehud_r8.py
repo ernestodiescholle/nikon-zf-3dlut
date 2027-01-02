@@ -31,22 +31,23 @@ int main(void) {
         assert(fx_lv_any_active(&f)==(m!=0));
         s->live_hud_open=1;
         assert(fx_lv_any_active(&f)==(m!=0 && !pause));
-        assert(fx_lv_preview_mist(&f)==(pause ? 0 : m));
+        assert(fx_lv_preview_mist(&f, lut3d)==(pause ? 0 : m));
         lut3d=1;
+        assert(fx_lv_preview_mist(&f, lut3d)==m);
         assert(fx_lv_any_active(&f));
         lut3d=0; f.leak_mode=1;
         assert(fx_lv_any_active(&f));
         f.leak_mode=0;
         assert(f.mist_mode==m);
         s->live_hud_open=0;
-        assert(fx_lv_preview_mist(&f)==m);
+        assert(fx_lv_preview_mist(&f, lut3d)==m);
         s->live_hud_open=1;
         f.mist_mode=ZF_PHOTO_FX_MIST_WHITE_50;
-        assert(!fx_lv_preview_mist(&f));
+        assert(!fx_lv_preview_mist(&f, lut3d));
         f.mist_mode=ZF_PHOTO_FX_MIST_BLACK_35;
-        assert(!fx_lv_preview_mist(&f));
+        assert(!fx_lv_preview_mist(&f, lut3d));
         s->live_hud_open=0;
-        assert(fx_lv_preview_mist(&f)==ZF_PHOTO_FX_MIST_BLACK_35);
+        assert(fx_lv_preview_mist(&f, lut3d)==ZF_PHOTO_FX_MIST_BLACK_35);
         f.mist_mode=m;
         s->live_hud_open=0;
         assert(fx_lv_any_active(&f)==(m!=0));
@@ -59,6 +60,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fno-sanitize-recover=all','-Iplugin','-Iinclude','-I../src','-','-o',exe],
                    input=code,text=True,check=True)
     subprocess.run([exe],check=True)
-assert fx.count('uint32_t lv_mist = fx_lv_preview_mist(st)') == 2
+assert fx.count('uint32_t lv_mist = fx_lv_preview_mist(st, want_lut3d)') == 2
 assert fx.count('mist_mode  = st->mist_mode;') == 2
 print('PASS preview pause/resume, 10 modes, LV3D and leak passthrough')

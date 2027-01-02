@@ -338,8 +338,7 @@ static inline int fx_lv3d_active_now(void)
             *(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA == 0u &&
             !fx_is_hsfc_active() &&
             __atomic_load_n(&zf_sync()->ab_compare_held, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&zf_sync()->lv3d_active, __ATOMIC_ACQUIRE) != 0u &&
-            !__atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE)) ? 1 : 0;
+            __atomic_load_n(&zf_sync()->lv3d_active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
 }
 
 static inline int fx_lv_leak_allowed_now(void)
@@ -355,10 +354,10 @@ static inline uint32_t fx_effective_lv_leak_tier(uint32_t leak_mode)
 
 /* Preview only. Leave recipe and still capture on the selected mode.
  * Both submission and held-frame selection must use the same policy. */
-static uint32_t fx_lv_preview_mist(volatile const ZfPhotoFxState *st)
+static uint32_t fx_lv_preview_mist(volatile const ZfPhotoFxState *st, int lut3d)
 {
     uint32_t mode = st->mist_mode;
-    if (mode >= ZF_PHOTO_FX_MIST_WHITE_20 && mode <= ZF_PHOTO_FX_MIST_BLACK_50 &&
+    if (mode >= ZF_PHOTO_FX_MIST_WHITE_20 && mode <= ZF_PHOTO_FX_MIST_BLACK_50 && !lut3d &&
         __atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE))
         return ZF_PHOTO_FX_MIST_OFF;
     return mode;
@@ -371,9 +370,8 @@ static inline int fx_lv_any_active(volatile const ZfPhotoFxState *st)
         return 0;
     }
     /* V8.4.2 + V8.7.1: LiveView engages CPU for Mist/HDF, DUAL_HW-only LV Light Leak, or Mode 1 3D-LV. */
-    return (fx_lv_preview_mist(st) != ZF_PHOTO_FX_MIST_OFF ||
-            fx_effective_lv_leak_tier(st->leak_mode) != 0u ||
-            fx_lv3d_active_now()) ? 1 : 0;
+    return fx_lv3d_active_now() || fx_lv_preview_mist(st, 0) != ZF_PHOTO_FX_MIST_OFF ||
+           fx_effective_lv_leak_tier(st->leak_mode) != 0u;
 }
 
 static ZfLvLeakCache *fx_get_lv_leak_cache(void)
@@ -906,9 +904,10 @@ static inline uint32_t fx_get_or_init_lv_leak_seed(volatile ZfPhotoFxState *st)
     return s;
 }
 
-static inline uint32_t fx_lv_cfg_mode(uint32_t lv_mist, uint32_t lv_leak_tier)
+static inline uint32_t fx_lv_cfg_mode(uint32_t lv_mist, uint32_t lv_leak_tier, uint32_t gen)
 {
-    return (lv_mist & 0xffu) ^ ((lv_leak_tier & 0xffu) << 24);
+    /* Separate fields so a simultaneous Mist and LUT change cannot cancel out. */
+    return (lv_mist & 15u) | ((lv_leak_tier & 15u) << 4) | (gen << 8);
 }
 
 static inline uint32_t fx_lv_cfg_base(uint32_t lv_mist, uint32_t lv_leak_tier, uint32_t lv_leak_seed)
@@ -1442,10 +1441,10 @@ static int fx_pick_lv_shadow_slot(volatile ZfPhotoFxState *st,
 static inline void fx_lv_disp_redirect_only(
     volatile ZfPhotoFxState *st, uint64_t desc, uint64_t *disp_regs, FxLvGeom *g)
 {
-    uint32_t lv_mist = fx_lv_preview_mist(st);
+    int want_lut3d = fx_lv3d_active_now();
+    uint32_t lv_mist = fx_lv_preview_mist(st, want_lut3d);
     uint32_t lv_leak = fx_effective_lv_leak_tier(st->leak_mode);
     int use_fx = (lv_mist != ZF_PHOTO_FX_MIST_OFF || lv_leak != 0u) ? 1 : 0;
-    int want_lut3d = fx_lv3d_active_now();
     volatile ZfLvPipeCache *cache = zf_lv_pipe_cache();
     uint64_t raw_y = 0ull, y_pa = 0ull, y_va = 0ull, y_bytes = 0ull, uv;
     uint32_t base_idx, cur_gen, exp_cfg, exp_str, exp_cxy, exp_cwh, uy0, stry;
@@ -1459,7 +1458,7 @@ static inline void fx_lv_disp_redirect_only(
     uy0      = (uint32_t)g->crop_y0;
     base_idx = __atomic_load_n(&st->held_idx, __ATOMIC_ACQUIRE) & 1u;
     cur_gen  = want_lut3d ? __atomic_load_n(&zf_sync()->lv3d_gen, __ATOMIC_ACQUIRE) : 0u;
-    exp_cfg  = fx_lv_cfg_mode(lv_mist, lv_leak) ^ cur_gen;
+    exp_cfg  = fx_lv_cfg_mode(lv_mist, lv_leak, cur_gen);
     exp_str  = g->ystride | (g->uvstride << 16);
     exp_cxy  = g->crop_x0 | (g->crop_w << 16);
     exp_cwh  = g->crop_h  | ((uy0 & 0xffffu) << 16);
@@ -1509,17 +1508,35 @@ static inline void fx_lv_disp_redirect_only(
     }
 }
 
+static __attribute__((noinline)) int fx_held_matches(volatile const ZfLvHeldSlot *h,
+    uint32_t fmt, uint32_t cfg, uint32_t strides, uint32_t xy, uint32_t wh)
+{
+    return h->y && h->uv && h->fmt == fmt && h->cfg == cfg &&
+           h->strides == strides && h->crop_xy == xy && h->crop_wh == wh;
+}
+
+/* During Fn, leave time for OSD submissions between CPU grades. The display
+ * redirect keeps using the latest matching shadow frame. No sleeping in hooks. */
+static inline int fx_hud_reuse_grade(volatile const ZfPhotoFxState *st, uint64_t now,
+    uint32_t fmt, uint32_t cfg, uint32_t strides, uint32_t xy, uint32_t wh)
+{
+    uint64_t last = __atomic_load_n(&st->last_lv_grade_tick, __ATOMIC_ACQUIRE);
+    if (!last || now < last || now - last >= 432000ull) return 0; /* 18 ms at 24 MHz */
+    uint32_t idx = __atomic_load_n(&st->held_idx, __ATOMIC_ACQUIRE) & 1u;
+    return fx_held_matches(&st->held[idx], fmt, cfg, strides, xy, wh);
+}
+
 static int __attribute__((noinline))
 fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
                   uint64_t *disp_regs, FxLvGeom *g)
 {
     int task_submit = (!disp_regs);
-    uint32_t lv_mist = fx_lv_preview_mist(st), lv_grain = 0u;
+    int want_lut3d = fx_lv3d_active_now();
+    uint32_t lv_mist = fx_lv_preview_mist(st, want_lut3d), lv_grain = 0u;
     uint32_t lv_leak = fx_effective_lv_leak_tier(st->leak_mode);
     uint32_t lv_leak_seed = (lv_leak != 0u) ? fx_get_or_init_lv_leak_seed(st) : 0u;
     int is_bw_lv = (*(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) ? 1 : 0;
     int use_fx = (lv_mist != ZF_PHOTO_FX_MIST_OFF || lv_leak != 0u) ? 1 : 0;
-    int want_lut3d = fx_lv3d_active_now();
     int use_lut3d = want_lut3d;
     int need_uv = (use_lut3d || (lv_leak != 0u && !is_bw_lv)) ? 1 : 0;
     volatile ZfLvPipeCache *cache = zf_lv_pipe_cache();
@@ -1685,7 +1702,7 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
     }
     cfg_key    = (uint64_t)fx_lv_cfg_base(lv_mist, lv_leak, lv_leak_seed) |
                  ((uint64_t)(use_lut3d ? lv3d_gen : 0u) << 32);
-    cfg_mode32 = fx_lv_cfg_mode(lv_mist, lv_leak) ^ (use_lut3d ? lv3d_gen : 0u);
+    cfg_mode32 = fx_lv_cfg_mode(lv_mist, lv_leak, use_lut3d ? lv3d_gen : 0u);
 
     /* Cold-boot / MIPU-Neutral settle cooldown:
      * - wu > 2: keep prev[0] tracking warm while staying on clean stock passthrough.
@@ -1742,12 +1759,7 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
     if (stream_gap) {
         uint32_t cur_hidx = __atomic_load_n(&st->held_idx, __ATOMIC_ACQUIRE) & 1u;
         /* Keep matching graded shadow slot live across transient >250ms shutter pauses! */
-        if (st->held[cur_hidx].y == 0ull ||
-            st->held[cur_hidx].fmt != fmt ||
-            st->held[cur_hidx].cfg != cfg_mode32 ||
-            st->held[cur_hidx].strides != strides ||
-            st->held[cur_hidx].crop_xy != crop_xy ||
-            st->held[cur_hidx].crop_wh != held_cwh) {
+        if (!fx_held_matches(&st->held[cur_hidx], fmt, cfg_mode32, strides, crop_xy, held_cwh)) {
             fx_clear_held(st);
         }
         st->pending_desc = 0ull;
@@ -1772,6 +1784,12 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
     st->dim = dim; st->strides = strides; st->origin = origin; st->end = end;
     st->fmt = fmt; st->cfg = cfg_mode32; st->input_uv = uv;
     st->input_y = uv_valid ? raw_y : 0ull;
+
+    /* Track every input even when reusing a grade so prev[0] stays current. */
+    if (use_lut3d && same && st->input_y && !clearing_warmup && !stream_gap &&
+        fx_hud_priority() && fx_hud_reuse_grade(st, now_pop_tick, fmt, cfg_mode32,
+                                               strides, crop_xy, held_cwh))
+        goto release_out;
 
     if (st->input_y) {
         int have_ret = (same && old_y != 0ull && fx_lv_retained(old_y, old_uv, fmt)) ? 1 : 0;
@@ -1822,14 +1840,8 @@ fx_lv_grade_frame(volatile ZfPhotoFxState *st, uint64_t *req_io, uint64_t desc,
      * already published in held[cur_hidx], keep held[cur_hidx] without re-running 9 ms NEON! */
     {
         uint32_t cur_hidx = __atomic_load_n(&st->held_idx, __ATOMIC_ACQUIRE) & 1u;
-        if (st->held[cur_hidx].y != 0ull &&
-            st->held[cur_hidx].primed_y == y_pa &&
-            st->held[cur_hidx].post_fp  == pre_fp &&
-            st->held[cur_hidx].fmt      == fmt &&
-            st->held[cur_hidx].cfg      == cfg_mode32 &&
-            st->held[cur_hidx].strides  == strides &&
-            st->held[cur_hidx].crop_xy  == crop_xy &&
-            st->held[cur_hidx].crop_wh  == held_cwh) {
+        if (fx_held_matches(&st->held[cur_hidx], fmt, cfg_mode32, strides, crop_xy, held_cwh) &&
+            st->held[cur_hidx].primed_y == y_pa && st->held[cur_hidx].post_fp == pre_fp) {
             cache->last_bypass_reason = cache->last_bypass_reason | 0x080u;
             if (clearing_warmup) {
                 __atomic_store_n(&st->lv_warmup, 0u, __ATOMIC_RELEASE);
@@ -2099,7 +2111,8 @@ void zf_photo_fx_tick(void)
             const ZfOsdBadgeDraw *cleanup = hud_draw.visible ? &hide : 0;
             /* Mist can delay the task past an OSD submission. Include queued
              * planes in the task pass, keeping all drawing out of the ISRs. */
-            if (hud_draw.visible && st->mist_mode != ZF_PHOTO_FX_MIST_OFF) {
+            if (hud_draw.visible && (st->mist_mode != ZF_PHOTO_FX_MIST_OFF ||
+                __atomic_load_n(&zf_sync()->lv3d_active, __ATOMIC_ACQUIRE))) {
                 zf_osd_badge_sync(&st->badge, &hide, &st->live_hud_osd, &hud_draw);
                 return;
             }
