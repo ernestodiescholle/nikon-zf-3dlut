@@ -338,7 +338,8 @@ static inline int fx_lv3d_active_now(void)
             *(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA == 0u &&
             !fx_is_hsfc_active() &&
             __atomic_load_n(&zf_sync()->ab_compare_held, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&zf_sync()->lv3d_active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+            __atomic_load_n(&zf_sync()->lv3d_active, __ATOMIC_ACQUIRE) != 0u &&
+            !__atomic_load_n(&zf_lut_state()->live_hud_open, __ATOMIC_ACQUIRE)) ? 1 : 0;
 }
 
 static inline int fx_lv_leak_allowed_now(void)

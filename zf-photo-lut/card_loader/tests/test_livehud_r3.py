@@ -124,6 +124,7 @@ int main(void){
   for(unsigned k=i,j=0;j<3;j++,k/=33)base->rgb[i][j]=(k%33)*65535/32;
  memcpy(pool,base,sizeof(*base));
  for(int m=0;m<4;m++){
+  unsigned pre_strength=fits;
   st->owned_buf_ptr=m?pool:NULL;st->cube_buf_slot=10;st->lv_mode=m;
   st->active_slot=10;st->strength_pct=100;st->tuning=(ZfLookTuning){.recipe_mode=1};st->tuning_hash=0;
   st->live_hud_open=1;st->live_hud_row=1;
@@ -137,10 +138,11 @@ int main(void){
   assert(edit_delta(sy->edits,35,9)==-10&&!sy->control_job);sy->loader_lock=0;
   TICK();sy->shutter_phys_sw2=1;cb(&ticket);assert(edit_delta(sy->edits,35,9)==-10);
   sy->shutter_phys_sw2=0;TICK();assert(st->strength_pct==100);cb(&ticket);assert(st->strength_pct==90);
+  assert(fits==pre_strength+(m==1||m==3));
   unsigned pre_slot=fits;
   queue_edit(st,44,-11);queue_edit(st,35,25);queue_edit(st,0,-1);
   ticks+=200;TICK();cb(&ticket);assert(st->active_slot==21&&st->strength_pct==100&&st->tuning.highlight==-1);
-  assert(fits==pre_slot+(m==0||m==3));
+  assert(fits==pre_slot+(m==0||m==1||m==3));
   st->cfg_save_delay=0;st->cache_dirty=1;TICK();cb(&ticket);TICK();cb(&ticket);
   assert(!st->cfg_dirty&&!st->cache_dirty);
   assert(loads==1&&saves==(unsigned)m+1&&cached==(unsigned)m+1);
@@ -153,20 +155,20 @@ int main(void){
   queue_edit(st,30,-1);cb(&ticket);assert(sy->edits&&fits==before);
   ticks+=200;TICK();inject=m==0;cb(&ticket);
   assert(st->strength_pct==90&&st->tuning.wb_rb==4&&st->tuning.wb_gm==-1&&st->tuning.highlight==0);
-  assert(fits==before+(m==0||m==3));
+  assert(fits==before+(m==0||m==1||m==3));
   if(!m){
    assert(sy->edits);ticks+=199;TICK();assert(!sy->control_job);
    ticks++;TICK();cb(&ticket);assert(st->tuning.wb_rb==3&&fits==before+2);
   }
   st->cfg_dirty=0;
  }
- assert(bakes==9&&fits==6);
+ assert(bakes==9&&fits==9);
  st->lv_mode=0;st->owned_buf_ptr=NULL;fail_load=1;st->rcp_dirty=0;
  st->strength_pct=100;queue_edit(st,35,-10);ticks+=200;TICK();cb(&ticket);
  assert(st->strength_pct==100&&loads==2&&!st->rcp_dirty&&!st->cfg_dirty);
  queue_edit(st,25,-1);ticks+=200;TICK();cb(&ticket);assert(st->tuning.wb_rb==4&&!st->rcp_dirty);
  st->owned_buf_ptr=pool;st->cube_buf_slot=st->active_slot;queue_edit(st,35,-10);
- ticks+=200;TICK();cb(&ticket);assert(st->strength_pct==90&&fits==7);
+ ticks+=200;TICK();cb(&ticket);assert(st->strength_pct==90&&fits==10);
  st->tuning.wb_rb=4;queue_edit(st,25,1);queue_edit(st,25,-1);
  assert(edit_delta(sy->edits,25,5)==-1);
  sy->shutter_inh_applied=1;ticks+=250;TICK();assert(!sy->control_job);
