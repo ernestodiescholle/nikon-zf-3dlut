@@ -581,6 +581,25 @@ typedef struct {
     volatile uint32_t hud_cleanup_ticks;
     volatile uint64_t edit_ticks, fit_end_ticks, hud_fit_preview;
     char              live_hud_text[48];
+    struct {
+        uint8_t  saved;        /* 1 = valid baseline captured in orig_* */
+        uint8_t  applied;      /* 1 = active 5600K override owned for 22_Pacific_Mist.z8c */
+        uint8_t  locked;       /* 1 = error occurred; automatic WB writes disabled */
+        uint8_t  changed_mask; /* bit0 = 0x07000502 (mode), bit1 = 0x07000515 (kelvin) */
+        uint8_t  last_op;      /* 0=NONE, 1=APPLY, 2=RESTORE, 3=SKIP */
+        uint8_t  last_rc;      /* status/error enum */
+        uint8_t  pad[2];
+        uint32_t orig_mode;
+        uint32_t orig_auto;
+        uint32_t orig_k;
+        uint32_t rb_mode;
+        uint32_t rb_auto;
+        uint32_t rb_k;
+        uint32_t apply_count;
+        uint32_t restore_count;
+        uint32_t skip_count;
+        uint32_t error_count;
+    } wb_r13;
 } ZfPluginState;
 
 _Static_assert(__builtin_offsetof(ZfPluginState, slots) == 0x260u, "slots offset mismatch");

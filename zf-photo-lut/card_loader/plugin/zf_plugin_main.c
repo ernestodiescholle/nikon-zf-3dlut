@@ -80,6 +80,20 @@ typedef int (*zf_delete_fn)(const char *path);
 
 /* Disassembly-verified Nikon Zf C3.01 Picture Control & Cloud Picture Control (云创) APIs */
 #define ZF_FW_PROP_GET_VA      0x403f6118ull
+#define ZF_FW_PROP_SET_VA      0x403f611cull
+#define ZF_PROP_WB_MODE        0x07000502u
+#define ZF_PROP_WB_AUTO        0x07000503u
+#define ZF_PROP_WB_SUB510      0x07000510u
+#define ZF_PROP_WB_KELVIN      0x07000515u
+#define ZF_WB_MODE_AUTO        0u
+#define ZF_WB_MODE_KELVIN      7u
+#define ZF_WB_MODE_MAX         9u
+#define ZF_WB_AUTO_MAX         2u
+#define ZF_WB_K_MIN            2500u
+#define ZF_WB_K_MAX            10000u
+#define ZF_WB_R13_TARGET_K     5600u
+#define ZF_WB_CHG_MODE         1u
+#define ZF_WB_CHG_KELVIN       2u
 #define ZF_FW_PC_GET_VA        0x40404638ull /* Active PC ID (Photo: 0..48 via prop 0x07000518 & table 0x429d93e8; 2=Neutral, 31..39=C1..C9, 40..48=Cloud 1..9) */
 #define ZF_FW_PC_SET_VA        0x40404780ull /* Set PC ID (0..48 -> 0x410a3db8 -> 0x410a4e9c: writes 0x07000518 & 0x01001c28 + calls 0x40e98d70 ISP/HUD notify) */
 #define ZF_FW_PC_NOTIFY_VA     0x40e98d70ull /* Thread-safe PC event 0x40000410 notify (zero NVRAM write!) */
@@ -1883,6 +1897,11 @@ static uint32_t fw_prop_get(uint32_t prop_id)
     return (uint32_t)zf_fw_call2_tramp(ZF_FW_PROP_GET_VA, (uint64_t)prop_id, 0ull);
 }
 
+static uint32_t fw_prop_set(uint32_t prop_id, uint32_t val)
+{
+    return (uint32_t)zf_fw_call2_tramp(ZF_FW_PROP_SET_VA, (uint64_t)prop_id, (uint64_t)val) & 1u;
+}
+
 static uint32_t fw_pc_get(void)
 {
     return (uint32_t)zf_fw_call2_tramp(ZF_FW_PC_GET_VA, 0ull, 0ull);
@@ -3665,8 +3684,8 @@ static uint32_t __attribute__((noinline)) append_u64_hex(char *dst, uint32_t pos
     return pos;
 }
 
-#define ZF_WB_DIAG_R12 1
-#if !ZF_WB_DIAG_R12
+#define ZF_WB_DIAG_R13 1
+#if !ZF_WB_DIAG_R13
 static uint64_t cycles_to_us(uint64_t cyc, uint64_t freq)
 {
     if (freq == 0ull) return 0ull;
@@ -3714,17 +3733,15 @@ static uint32_t __attribute__((noinline)) append_i32_dec(char *dst, uint32_t pos
     return append_u64_dec(dst, pos, cap, (uint64_t)(uint32_t)v);
 }
 
-#if ZF_WB_DIAG_R12
-/* C3.01 WB quick panel reads these four properties in 0x4045f24c.
- * The last feeds the 31-entry Kelvin lookup in 0x404ece00. It can be
- * a remembered preset even while Auto is active. Log raw values only. */
+#if ZF_WB_DIAG_R13
+/* R13: manual WB13 diagnostic exporter (read-only on camera properties; preserves WB12_*.LOG). */
 int32_t ZF_COLD zf_lut_export_diag_log(void)
 {
     ZfPluginState *st = zf_lut_state();
     const ZfStubState *stub = zf_stub_state();
-    __attribute__((aligned(64))) char buf[192];
-    char path[] = "A:\\LUT\\WB12_00.LOG";
-    uint64_t sample[4];
+    __attribute__((aligned(64))) char buf[256];
+    char path[] = "A:\\LUT\\WB13_00.LOG";
+    uint64_t args[20];
     uint32_t n, p, wrote = 0u;
     int rc = -41;
 
@@ -3740,14 +3757,37 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
         zf_close(fd);
     }
     if (n == 100u) goto done;
-    sample[0] = fw_prop_get(0x07000502u);
-    sample[1] = fw_prop_get(0x07000503u);
-    sample[2] = fw_prop_get(0x07000510u);
-    sample[3] = fw_prop_get(0x07000515u);
-    if (sample[0] != fw_prop_get(0x07000502u)) goto done;
+    args[0] = fw_prop_get(ZF_PROP_WB_MODE);
+    args[1] = fw_prop_get(ZF_PROP_WB_AUTO);
+    args[2] = fw_prop_get(ZF_PROP_WB_SUB510);
+    args[3] = fw_prop_get(ZF_PROP_WB_KELVIN);
+    if (args[0] != fw_prop_get(ZF_PROP_WB_MODE) || args[3] != fw_prop_get(ZF_PROP_WB_KELVIN)) goto done;
+    args[4]  = st->wb_r13.saved;
+    args[5]  = st->wb_r13.orig_mode;
+    args[6]  = st->wb_r13.orig_auto;
+    args[7]  = st->wb_r13.orig_k;
+    args[8]  = st->wb_r13.rb_mode;
+    args[9]  = st->wb_r13.rb_auto;
+    args[10] = st->wb_r13.rb_k;
+    args[11] = st->wb_r13.applied;
+    args[12] = st->wb_r13.locked;
+    args[13] = st->wb_r13.changed_mask;
+    args[14] = st->wb_r13.last_op;
+    args[15] = st->wb_r13.last_rc;
+    args[16] = st->wb_r13.apply_count;
+    args[17] = st->wb_r13.restore_count;
+    args[18] = st->wb_r13.skip_count;
+    args[19] = st->wb_r13.error_count;
     p = mini_fmt(buf, sizeof(buf),
-        "ZF_WB_R12=1\nMODE_RAW=%u\nAUTO_RAW=%u\nSUB_510_RAW=%u\nK_PRESET_RAW=%u\n", sample);
-    if (!p || p >= sizeof(buf)-1u) goto done;
+        "ZF_WB_R13=1\n"
+        "LIVE=%u/%u/%u/%u\n"
+        "ORIG=%u/%u/%u/%u\n"
+        "TARGET=7/5600\n"
+        "RB=%u/%u/%u\n"
+        "STATE=%u/%u/%u/%u/%u\n"
+        "CNT=%u/%u/%u/%u\n",
+        args);
+    if (!p || p >= sizeof(buf) - 1u) goto done;
     /* Create once. Never use zf_write_file here: it deletes before opening. */
     dcache_civac_range(buf, sizeof(buf));
     int fd = ZF_FILE_OPEN(path, 0x101u, 0x20u);
@@ -4383,6 +4423,334 @@ static int ZF_COLD rebake_tuning_locked(ZfPluginState *st)
     return 0;
 }
 
+enum {
+    ZF_WB_OP_NONE = 0,
+    ZF_WB_OP_APPLY = 1,
+    ZF_WB_OP_RESTORE = 2,
+    ZF_WB_OP_SKIP = 3
+};
+
+enum {
+    ZF_WB_RC_OK = 0,
+    ZF_WB_RC_ALREADY = 1,
+    ZF_WB_RC_MANUAL_KEEP = 2,
+    ZF_WB_RC_PARTIAL_RB = 3,
+    ZF_WB_RC_ERR_UNSTABLE = 4,
+    ZF_WB_RC_ERR_INVALID = 5,
+    ZF_WB_RC_ERR_SET_MODE = 6,
+    ZF_WB_RC_ERR_SET_K = 7,
+    ZF_WB_RC_ERR_VERIFY = 8,
+    ZF_WB_RC_ERR_RESTORE = 9,
+    ZF_WB_RC_SKIP_GUARD = 10,
+    ZF_WB_RC_SKIP_LOCKED = 11
+};
+
+static int ZF_COLD wb_r13_is_pacific_mist(const ZfPluginState *st)
+{
+    if (st->tuning.recipe_mode == 0u ||
+        st->active_slot == 0u || st->active_slot > st->slot_count ||
+        !st->slots[st->active_slot - 1u].valid ||
+        st->active_slot_has_rcp == 0u) {
+        return 0;
+    }
+    return str_eq_ci(path_basename_ci(st->slots[st->active_slot - 1u].path),
+                     "22_Pacific_Mist.z8c");
+}
+
+static int ZF_COLD wb_r13_shutter_busy(const ZfPluginState *st)
+{
+    const ZfPluginSync *sy = zf_sync();
+    return (__atomic_load_n(&sy->still_in_flight, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&st->shutter_quiet_frames, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&sy->shutter_inh_want, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&sy->shutter_inh_applied, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&sy->shutter_phys_sw2, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+static int ZF_COLD wb_r13_photo_color(void)
+{
+    if (*(const volatile uint32_t *)(uintptr_t)ZF_SHOOT_MODE_VA != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)ZF_BW_MODE_VA != 0u) {
+        return 0;
+    }
+    return (fw_prop_get(ZF_PROP_SHOOT_MODE) == 0u &&
+            fw_prop_get(ZF_PROP_BW_MODE) == 0u) ? 1 : 0;
+}
+
+static int ZF_COLD wb_r13_read_consistent(uint32_t *m, uint32_t *a, uint32_t *k)
+{
+    uint32_t m1 = fw_prop_get(ZF_PROP_WB_MODE);
+    uint32_t a1 = fw_prop_get(ZF_PROP_WB_AUTO);
+    uint32_t k1 = fw_prop_get(ZF_PROP_WB_KELVIN);
+    if (fw_prop_get(ZF_PROP_WB_MODE) != m1 ||
+        fw_prop_get(ZF_PROP_WB_KELVIN) != k1) {
+        return 0;
+    }
+    *m = m1;
+    *a = a1;
+    *k = k1;
+    return 1;
+}
+
+static int ZF_COLD wb_r13_valid(uint32_t m, uint32_t a, uint32_t k)
+{
+    return (m <= ZF_WB_MODE_MAX && a <= ZF_WB_AUTO_MAX &&
+            k >= ZF_WB_K_MIN && k <= ZF_WB_K_MAX) ? 1 : 0;
+}
+
+static void ZF_COLD wb_r13_sample_rb(ZfPluginState *st)
+{
+    st->wb_r13.rb_mode = fw_prop_get(ZF_PROP_WB_MODE);
+    st->wb_r13.rb_auto = fw_prop_get(ZF_PROP_WB_AUTO);
+    st->wb_r13.rb_k    = fw_prop_get(ZF_PROP_WB_KELVIN);
+}
+
+/* R13: called ONLY under loader_lock from normal task contexts (Release worker / UI menu).
+ * Never called from boot, rescan, Fn open, LV tick, ISR, or capture paths. */
+static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
+{
+    int want = wb_r13_is_pacific_mist(st);
+
+    if ((!want && !st->wb_r13.applied) || (want && !allow_apply)) {
+        return;
+    }
+    if (want && st->wb_r13.applied) {
+        st->wb_r13.skip_count = st->wb_r13.skip_count + 1u;
+        return;
+    }
+    if (st->wb_r13.locked) {
+        st->wb_r13.last_op = ZF_WB_OP_SKIP;
+        st->wb_r13.last_rc = ZF_WB_RC_SKIP_LOCKED;
+        st->wb_r13.skip_count = st->wb_r13.skip_count + 1u;
+        return;
+    }
+    if (wb_r13_shutter_busy(st) || !wb_r13_photo_color()) {
+        st->wb_r13.last_op = ZF_WB_OP_SKIP;
+        st->wb_r13.last_rc = ZF_WB_RC_SKIP_GUARD;
+        st->wb_r13.skip_count = st->wb_r13.skip_count + 1u;
+        return;
+    }
+
+    if (want) {
+        uint32_t cur_m = 0u, cur_a = 0u, cur_k = 0u;
+        uint32_t m_rb, k_rb;
+        uint8_t chg = 0u;
+
+        if (!wb_r13_read_consistent(&cur_m, &cur_a, &cur_k)) {
+            st->wb_r13.locked = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_APPLY;
+            st->wb_r13.last_rc = ZF_WB_RC_ERR_UNSTABLE;
+            st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+            return;
+        }
+        if (!wb_r13_valid(cur_m, cur_a, cur_k)) {
+            st->wb_r13.rb_mode = cur_m;
+            st->wb_r13.rb_auto = cur_a;
+            st->wb_r13.rb_k    = cur_k;
+            st->wb_r13.locked = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_APPLY;
+            st->wb_r13.last_rc = ZF_WB_RC_ERR_INVALID;
+            st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+            return;
+        }
+        if (!st->wb_r13.saved) {
+            st->wb_r13.orig_mode = cur_m;
+            st->wb_r13.orig_auto = cur_a;
+            st->wb_r13.orig_k    = cur_k;
+            st->wb_r13.saved     = 1u;
+            st->wb_r13.changed_mask = 0u;
+        }
+        if (cur_m == ZF_WB_MODE_KELVIN && cur_k == ZF_WB_R13_TARGET_K) {
+            st->wb_r13.rb_mode = cur_m;
+            st->wb_r13.rb_auto = cur_a;
+            st->wb_r13.rb_k    = cur_k;
+            st->wb_r13.applied = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_APPLY;
+            st->wb_r13.last_rc = ZF_WB_RC_ALREADY;
+            st->wb_r13.apply_count = st->wb_r13.apply_count + 1u;
+            return;
+        }
+        if (cur_m != ZF_WB_MODE_KELVIN) {
+            uint32_t ok = fw_prop_set(ZF_PROP_WB_MODE, ZF_WB_MODE_KELVIN);
+            m_rb = fw_prop_get(ZF_PROP_WB_MODE);
+            if (!ok || m_rb != ZF_WB_MODE_KELVIN) {
+                if (m_rb != cur_m) {
+                    (void)fw_prop_set(ZF_PROP_WB_MODE, cur_m);
+                }
+                wb_r13_sample_rb(st);
+                st->wb_r13.saved = 0u;
+                st->wb_r13.applied = 0u;
+                st->wb_r13.changed_mask = 0u;
+                st->wb_r13.locked = 1u;
+                st->wb_r13.last_op = ZF_WB_OP_APPLY;
+                st->wb_r13.last_rc = ZF_WB_RC_ERR_SET_MODE;
+                st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+                return;
+            }
+            chg |= ZF_WB_CHG_MODE;
+        }
+        if (cur_k != ZF_WB_R13_TARGET_K) {
+            uint32_t ok = fw_prop_set(ZF_PROP_WB_KELVIN, ZF_WB_R13_TARGET_K);
+            k_rb = fw_prop_get(ZF_PROP_WB_KELVIN);
+            m_rb = fw_prop_get(ZF_PROP_WB_MODE);
+            if (!ok || k_rb != ZF_WB_R13_TARGET_K || m_rb != ZF_WB_MODE_KELVIN) {
+                if (k_rb != cur_k) {
+                    (void)fw_prop_set(ZF_PROP_WB_KELVIN, cur_k);
+                }
+                if ((chg & ZF_WB_CHG_MODE) != 0u || m_rb != cur_m) {
+                    (void)fw_prop_set(ZF_PROP_WB_MODE, cur_m);
+                }
+                if (cur_m == ZF_WB_MODE_AUTO && fw_prop_get(ZF_PROP_WB_AUTO) != cur_a) {
+                    (void)fw_prop_set(ZF_PROP_WB_AUTO, cur_a);
+                }
+                wb_r13_sample_rb(st);
+                st->wb_r13.saved = 0u;
+                st->wb_r13.applied = 0u;
+                st->wb_r13.changed_mask = 0u;
+                st->wb_r13.locked = 1u;
+                st->wb_r13.last_op = ZF_WB_OP_APPLY;
+                st->wb_r13.last_rc = ZF_WB_RC_PARTIAL_RB;
+                st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+                return;
+            }
+            chg |= ZF_WB_CHG_KELVIN;
+        }
+        wb_r13_sample_rb(st);
+        if (st->wb_r13.rb_mode != ZF_WB_MODE_KELVIN || st->wb_r13.rb_k != ZF_WB_R13_TARGET_K) {
+            if ((chg & ZF_WB_CHG_KELVIN) != 0u) {
+                (void)fw_prop_set(ZF_PROP_WB_KELVIN, cur_k);
+            }
+            if ((chg & ZF_WB_CHG_MODE) != 0u) {
+                (void)fw_prop_set(ZF_PROP_WB_MODE, cur_m);
+            }
+            wb_r13_sample_rb(st);
+            st->wb_r13.saved = 0u;
+            st->wb_r13.applied = 0u;
+            st->wb_r13.changed_mask = 0u;
+            st->wb_r13.locked = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_APPLY;
+            st->wb_r13.last_rc = ZF_WB_RC_ERR_VERIFY;
+            st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+            return;
+        }
+        st->wb_r13.changed_mask = chg;
+        st->wb_r13.applied = 1u;
+        st->wb_r13.last_op = ZF_WB_OP_APPLY;
+        st->wb_r13.last_rc = ZF_WB_RC_OK;
+        st->wb_r13.apply_count = st->wb_r13.apply_count + 1u;
+        return;
+    }
+
+    /* Restore path (!want && st->wb_r13.applied) */
+    {
+        uint32_t now_m = 0u, now_a = 0u, now_k = 0u;
+        int do_k, do_m, partial_manual;
+
+        if (!st->wb_r13.saved) {
+            st->wb_r13.applied = 0u;
+            return;
+        }
+        if (st->wb_r13.changed_mask == 0u) {
+            wb_r13_sample_rb(st);
+            st->wb_r13.applied = 0u;
+            st->wb_r13.saved = 0u;
+            st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+            st->wb_r13.last_rc = ZF_WB_RC_ALREADY;
+            st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
+            return;
+        }
+        if (!wb_r13_read_consistent(&now_m, &now_a, &now_k)) {
+            st->wb_r13.locked = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+            st->wb_r13.last_rc = ZF_WB_RC_ERR_UNSTABLE;
+            st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+            return;
+        }
+        if (now_m == ZF_WB_MODE_KELVIN && now_k != ZF_WB_R13_TARGET_K) {
+            st->wb_r13.rb_mode = now_m;
+            st->wb_r13.rb_auto = now_a;
+            st->wb_r13.rb_k    = now_k;
+            st->wb_r13.applied = 0u;
+            st->wb_r13.saved = 0u;
+            st->wb_r13.changed_mask = 0u;
+            st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+            st->wb_r13.last_rc = ZF_WB_RC_MANUAL_KEEP;
+            st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
+            return;
+        }
+        do_k = ((st->wb_r13.changed_mask & ZF_WB_CHG_KELVIN) != 0u &&
+                now_k == ZF_WB_R13_TARGET_K) ? 1 : 0;
+        do_m = ((st->wb_r13.changed_mask & ZF_WB_CHG_MODE) != 0u &&
+                now_m == ZF_WB_MODE_KELVIN) ? 1 : 0;
+        if (!do_k && !do_m) {
+            st->wb_r13.rb_mode = now_m;
+            st->wb_r13.rb_auto = now_a;
+            st->wb_r13.rb_k    = now_k;
+            st->wb_r13.applied = 0u;
+            st->wb_r13.saved = 0u;
+            st->wb_r13.changed_mask = 0u;
+            st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+            st->wb_r13.last_rc = ZF_WB_RC_MANUAL_KEEP;
+            st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
+            return;
+        }
+        if (do_k) {
+            int ok = (fw_prop_set(ZF_PROP_WB_KELVIN, st->wb_r13.orig_k) &&
+                      fw_prop_get(ZF_PROP_WB_KELVIN) == st->wb_r13.orig_k) ? 1 : 0;
+            if (!do_m && fw_prop_get(ZF_PROP_WB_MODE) != now_m) {
+                if (!fw_prop_set(ZF_PROP_WB_MODE, now_m) ||
+                    fw_prop_get(ZF_PROP_WB_MODE) != now_m) {
+                    ok = 0;
+                }
+            }
+            if (!ok) {
+                wb_r13_sample_rb(st);
+                st->wb_r13.locked = 1u;
+                st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+                st->wb_r13.last_rc = ZF_WB_RC_ERR_RESTORE;
+                st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+                return;
+            }
+        }
+        if (do_m) {
+            int ok = (fw_prop_set(ZF_PROP_WB_MODE, st->wb_r13.orig_mode) &&
+                      fw_prop_get(ZF_PROP_WB_MODE) == st->wb_r13.orig_mode) ? 1 : 0;
+            if (ok && st->wb_r13.orig_mode == ZF_WB_MODE_AUTO &&
+                now_a == st->wb_r13.orig_auto &&
+                fw_prop_get(ZF_PROP_WB_AUTO) != st->wb_r13.orig_auto) {
+                ok = (fw_prop_set(ZF_PROP_WB_AUTO, st->wb_r13.orig_auto) &&
+                      fw_prop_get(ZF_PROP_WB_AUTO) == st->wb_r13.orig_auto) ? 1 : 0;
+            }
+            if (!ok) {
+                wb_r13_sample_rb(st);
+                st->wb_r13.locked = 1u;
+                st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+                st->wb_r13.last_rc = ZF_WB_RC_ERR_RESTORE;
+                st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+                return;
+            }
+        }
+        wb_r13_sample_rb(st);
+        if ((do_k && st->wb_r13.rb_k != st->wb_r13.orig_k) ||
+            (do_m && st->wb_r13.rb_mode != st->wb_r13.orig_mode) ||
+            (do_m && st->wb_r13.orig_mode == ZF_WB_MODE_AUTO &&
+             now_a == st->wb_r13.orig_auto && st->wb_r13.rb_auto != st->wb_r13.orig_auto)) {
+            st->wb_r13.locked = 1u;
+            st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+            st->wb_r13.last_rc = ZF_WB_RC_ERR_RESTORE;
+            st->wb_r13.error_count = st->wb_r13.error_count + 1u;
+            return;
+        }
+        partial_manual = ((st->wb_r13.changed_mask & ZF_WB_CHG_MODE) != 0u && !do_m) ? 1 : 0;
+        st->wb_r13.applied = 0u;
+        st->wb_r13.saved = 0u;
+        st->wb_r13.changed_mask = 0u;
+        st->wb_r13.last_op = ZF_WB_OP_RESTORE;
+        st->wb_r13.last_rc = partial_manual ? ZF_WB_RC_MANUAL_KEEP : ZF_WB_RC_OK;
+        st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
+    }
+}
+
 void ZF_COLD zf_lut_tuning_cycle_row(uint32_t row_idx)
 {
     ZfPluginState *st = zf_lut_state();
@@ -4409,6 +4777,7 @@ void ZF_COLD zf_lut_tuning_cycle_row(uint32_t row_idx)
             }
         } else {
             st->tuning.recipe_mode = 0u;
+            wb_r13_sync_locked(st, 0);
         }
         mark_cfg_dirty_debounced(st);
         zf_lut_tuning_format_all();
@@ -4448,6 +4817,9 @@ int32_t zf_lut_select_slot(uint32_t slot_1based)
         (void)scan_cards_locked(st);
     }
     rc = select_slot_locked(st, slot_1based);
+    if (rc == 0) {
+        wb_r13_sync_locked(st, 1);
+    }
     ensure_lv_shadow_buf_locked(st);
     trigger_osd_toast(st, 90u);
     unlock_loader(st);
@@ -4951,6 +5323,7 @@ static inline __attribute__((always_inline)) void apply_controls_locked(ZfPlugin
         /* Apply the edits AFTER the destination recipe and BEFORE lookup/fit. */
         rc = select_slot_batch_locked(st, target, 1, edits);
         if (!rc) {
+            wb_r13_sync_locked(st, 1);
             if (!target) {
                 st->strength_pct = edit_values(&st->tuning, st->strength_pct, edits);
                 st->tuning_hash = zf_tuning_hash(&st->tuning);

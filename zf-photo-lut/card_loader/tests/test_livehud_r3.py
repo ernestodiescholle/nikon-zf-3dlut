@@ -23,6 +23,7 @@ static int inject;
 static void queue_edit(ZfPluginState *, uint32_t, int32_t);
 static void format_live_hud_text(ZfPluginState *);
 static void zf_photo_fx_invalidate_lv_pair(void){}
+#define wb_r13_sync_locked(s,a) ((void)0)
 static void (*cb)(const void *);
 static void post(void (*f)(const void *), const void *a, uint32_t n) {
  assert(n==4); cb=f; memcpy(&ticket,a,4); jobs++;
