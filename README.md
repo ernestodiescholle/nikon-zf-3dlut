@@ -42,6 +42,19 @@ Tap **Fn** in Live View to open the yellow bar near the bottom of the screen. In
 
 ---
 
+## Included Presets: 23 Ready-to-Use LUTs & Recipes
+
+You don't have to start from scratch — this repository includes **23 original `.z8c` 3D LUTs** paired with **23 matching `.RCP` recipes** (pre-tuned with Look Tuning, Mist/Film Grain settings, and native Kelvin White Balance `WB_K` for `V8.8.7-R14`). Just copy the contents of [`presets/LUT/`](presets/LUT/) straight into `SDCARD/LUT/`.
+
+- **Daylight & Portrait:** `Hell Luftig`, `Portrait 400`, `Sonnenlicht`, `Klassik Dia`, `Bergmorgen`, `Waldgruen`, `Terrakotta`
+- **Warm Film:** `Gold Stunde`, `Abendsonne`, `Huettenabend`, `Bernstein`
+- **Cinematic & Night:** `Moody Kino`, `Petrol Regen`, `Kunstlicht 800`, `Rot Cyan`, `Neon Nacht`, `Frost Kupfer`
+- **Signature Looks:** `Pacific Mist`, `Kobe Chrome`, `Osaka Neg`, `Sakura 400`, `Alpine Slide`, `Kyoto 500T`
+
+Browse all settings and Kelvin WB values in **[presets/README.md](presets/README.md)**.
+
+---
+
 ## How It Works (2-Part Setup)
 
 1. **One-time mini patch (EG stub):** Modifies only **14 out of 2,048** internal 64 KiB EG blocks so the camera can load a plugin from your SD card. The bootloader and factory calibration data are **never** touched.
