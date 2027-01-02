@@ -565,17 +565,17 @@ typedef struct {
     uint32_t          rcp_save_count;
     int32_t           rcp_last_rc;
     ZfMenuPt          tuning_pt;
-    uint64_t          tuning_evgs[9];
-    ZfMenuRow         tuning_rows[9];
-    uint8_t           tuning_row_alt[9];
-    uint8_t           tuning_pad[3];
-    uint16_t          tuning_row_utf16[9][32];
+    uint64_t          tuning_evgs[10];
+    ZfMenuRow         tuning_rows[10];
+    uint8_t           tuning_row_alt[10];
+    uint8_t           tuning_pad[2];
+    uint16_t          tuning_row_utf16[10][32];
     uint16_t          tuning_sum_utf16[16];
     char              last_saved_cfg_v886[384];
 
-    /* V8.8.7: Live-View Tuning HUD state (Option B: LUT + Strength + 7 Look Tuning sliders) */
+    /* V8.8.7: Live-View Tuning HUD state (Option B: LUT + Strength + 7 Look Tuning sliders + WB Kelvin) */
     volatile uint32_t live_hud_open;
-    volatile uint32_t live_hud_row;        /* 0=LUT, 1=Strength, 2..8=Look Tuning 0..6 */
+    volatile uint32_t live_hud_row;        /* 0=LUT, 1=Strength, 2..8=Look Tuning 0..6, 9=WB Kelvin */
     volatile uint32_t live_hud_gen;
     volatile uint32_t hud_last_frame;
     volatile uint32_t hud_cleanup_ticks;
@@ -588,7 +588,9 @@ typedef struct {
         uint8_t  changed_mask; /* bit0 = 0x07000502 (mode), bit1 = 0x07000515 (kelvin) */
         uint8_t  last_op;      /* 0=NONE, 1=APPLY, 2=RESTORE, 3=SKIP */
         uint8_t  last_rc;      /* status/error enum */
-        uint8_t  pad[2];
+        uint16_t target_k;     /* 0 = camera WB unchanged, else 2500..10000 */
+        uint16_t applied_k;    /* active override Kelvin currently owned */
+        uint16_t rcp_k;        /* Kelvin loaded from active slot .RCP */
         uint32_t orig_mode;
         uint32_t orig_auto;
         uint32_t orig_k;

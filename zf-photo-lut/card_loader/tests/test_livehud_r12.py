@@ -48,7 +48,7 @@ static uint32_t fw_prop_get(uint32_t id){
 }
 static int zf_open_ro(const char *p){
     assert(strlen(p)==18 && !strcmp(p+14,".LOG"));
-    assert(!strncmp(p+7,"WB13_",5));
+    assert(!strncmp(p+7,"WB14_",5));
     return ((p[12]-'0')*10+p[13]-'0')<existing?3:-1;
 }
 #define zf_close(fd) (++closes)
@@ -63,6 +63,7 @@ code += r'''
 int main(void){
     ZfPluginState *s=zf_lut_state();
     s->wb_r13.saved=1; s->wb_r13.orig_mode=0; s->wb_r13.orig_auto=2; s->wb_r13.orig_k=5880;
+    s->wb_r13.target_k=5600; s->wb_r13.applied_k=5600;
     s->wb_r13.rb_mode=7; s->wb_r13.rb_auto=2; s->wb_r13.rb_k=5600;
     s->wb_r13.applied=1; s->wb_r13.locked=0; s->wb_r13.changed_mask=3;
     s->wb_r13.last_op=1; s->wb_r13.last_rc=0;
@@ -73,18 +74,18 @@ int main(void){
     unstable=1; assert(zf_lut_export_diag_log()<0); unstable=0;
     assert(!opens && !locked);
     existing=2;
-    assert(!zf_lut_export_diag_log() && !strcmp(name,"A:\\LUT\\WB13_02.LOG"));
+    assert(!zf_lut_export_diag_log() && !strcmp(name,"A:\\LUT\\WB14_02.LOG"));
     assert(!strcmp(file,
-        "ZF_WB_R13=1\n"
+        "ZF_WB_R14=1\n"
         "LIVE=8/1/4/5560\n"
         "ORIG=1/0/2/5880\n"
-        "TARGET=7/5600\n"
+        "TGT=5600/5600\n"
         "RB=7/2/5600\n"
         "STATE=1/0/3/1/0\n"
         "CNT=2/1/3/4\n"));
     assert(s->diag_export_state==1 && closes==3 && !locked);
     stub0.loaded_path[0]='B';
-    assert(!zf_lut_export_diag_log() && !strcmp(name,"B:\\LUT\\WB13_03.LOG"));
+    assert(!zf_lut_export_diag_log() && !strcmp(name,"B:\\LUT\\WB14_03.LOG"));
     fail=1; assert(zf_lut_export_diag_log()<0 && !locked);
     fail=2; assert(zf_lut_export_diag_log()<0 && !locked && s->diag_export_state==2);
     existing=100; assert(zf_lut_export_diag_log()<0 && opens==4 && !locked);

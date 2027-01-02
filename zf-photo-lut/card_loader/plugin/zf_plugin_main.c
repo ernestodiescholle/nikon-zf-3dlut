@@ -2183,7 +2183,7 @@ static uint32_t append_signed_tuning(char *dst, uint32_t pos, uint32_t cap, int3
 
 void ZF_COLD zf_lut_tuning_format_all(void)
 {
-    static const char *const k_labels[8] = {
+    static const char *const k_labels[9] = {
         "Highlight: ",
         "Shadow: ",
         "Colour: ",
@@ -2191,6 +2191,7 @@ void ZF_COLD zf_lut_tuning_format_all(void)
         "Chrome Blue: ",
         "WB Red/Blue: ",
         "WB Grn/Mag: ",
+        "WB Kelvin: ",
         "Recipe Mode: ",
     };
     static const char *const k_strength3[3] = { "Off", "Weak", "Strong" };
@@ -2199,7 +2200,7 @@ void ZF_COLD zf_lut_tuning_format_all(void)
     char tmp[32];
     uint32_t r, p;
 
-    for (r = 0u; r < 8u; ++r) {
+    for (r = 0u; r < 9u; ++r) {
         tmp[0] = '\0';
         p = str_append(tmp, 0u, sizeof(tmp), k_labels[r]);
         switch (r) {
@@ -2210,13 +2211,21 @@ void ZF_COLD zf_lut_tuning_format_all(void)
         case 4u: (void)str_append(tmp, p, sizeof(tmp), k_strength3[(t->chrome_blue <= 2u) ? t->chrome_blue : 0u]); break;
         case 5u: (void)append_signed_tuning(tmp, p, sizeof(tmp), (int32_t)t->wb_rb); break;
         case 6u: (void)append_signed_tuning(tmp, p, sizeof(tmp), (int32_t)t->wb_gm); break;
+        case 7u:
+            if (st->wb_r13.target_k == 0u) {
+                (void)str_append(tmp, p, sizeof(tmp), "Off");
+            } else {
+                p = append_u64_dec(tmp, p, sizeof(tmp), (uint64_t)st->wb_r13.target_k);
+                (void)str_append(tmp, p, sizeof(tmp), "K");
+            }
+            break;
         default: (void)str_append(tmp, p, sizeof(tmp), t->recipe_mode ? "Per LUT" : "Global"); break;
         }
         (void)ascii_to_utf16(st->tuning_row_utf16[r], 32u, tmp);
     }
-    (void)ascii_to_utf16(st->tuning_row_utf16[8], 32u, "Reset Tuning");
+    (void)ascii_to_utf16(st->tuning_row_utf16[9], 32u, "Reset Tuning");
 
-    if (!tuning_is_neutral(t)) {
+    if (!tuning_is_neutral(t) || st->wb_r13.target_k != 0u) {
         (void)ascii_to_utf16(st->tuning_sum_utf16, 16u, "Tune");
     } else if (st->active_slot_has_rcp) {
         (void)ascii_to_utf16(st->tuning_sum_utf16, 16u, "RCP");
@@ -2376,11 +2385,17 @@ static inline void invalidate_s33_cache(uint32_t *cache)
     }
 }
 
-/* R4: signed fields [0..34] seven sliders, [35..43] strength, [44..59] slot.
+/* Signed fields [0..34] tuning, [35..43] strength, [44..59] slot, [60..63] WB Kelvin step.
  * One CAS includes every row, including the full -4 to +4 WB excursion. */
 #define EDIT_STRENGTH 35u
 #define EDIT_SLOT 44u
-#define EDIT_VALUES ((1ull << EDIT_SLOT) - 1ull)
+#define EDIT_WBK 60u
+#define EDIT_SLOT_MASK (0xffffull << EDIT_SLOT)
+#define EDIT_VALUES (~EDIT_SLOT_MASK)
+#define ZF_WB_K_PRESET_COUNT 10u
+static const uint16_t k_wb_k_presets[ZF_WB_K_PRESET_COUNT] = {
+    0u, 3200u, 4000u, 4500u, 5000u, 5200u, 5600u, 6000u, 6500u, 7000u
+};
 _Static_assert(sizeof(ZfLookTuning) == 8 && __builtin_offsetof(ZfLookTuning, recipe_mode) == 7,
                "HUD slider byte layout");
 
@@ -2392,6 +2407,47 @@ static int32_t bounded(int32_t v, int32_t lo, int32_t hi)
 static int32_t edit_delta(uint64_t edits, uint32_t shift, uint32_t bits)
 {
     return (int32_t)((int64_t)(edits << (64u - shift - bits)) >> (64u - bits));
+}
+
+static uint32_t wb_k_step(uint32_t cur_k, int32_t delta)
+{
+    int32_t i;
+    if (delta == 0) return cur_k;
+    for (i = 0; i < (int32_t)ZF_WB_K_PRESET_COUNT; ++i) {
+        if ((uint32_t)k_wb_k_presets[i] == cur_k) {
+            return (uint32_t)k_wb_k_presets[bounded(i + delta, 0, (int32_t)ZF_WB_K_PRESET_COUNT - 1)];
+        }
+    }
+    if (delta > 0) {
+        for (i = 0; i < (int32_t)ZF_WB_K_PRESET_COUNT; ++i) {
+            if ((uint32_t)k_wb_k_presets[i] > cur_k) {
+                return (uint32_t)k_wb_k_presets[bounded(i + delta - 1, 0, (int32_t)ZF_WB_K_PRESET_COUNT - 1)];
+            }
+        }
+        return (uint32_t)k_wb_k_presets[ZF_WB_K_PRESET_COUNT - 1u];
+    }
+    for (i = (int32_t)ZF_WB_K_PRESET_COUNT - 1; i >= 0; --i) {
+        if ((uint32_t)k_wb_k_presets[i] < cur_k) {
+            return (uint32_t)k_wb_k_presets[bounded(i + delta + 1, 0, (int32_t)ZF_WB_K_PRESET_COUNT - 1)];
+        }
+    }
+    return 0u;
+}
+
+static uint32_t wb_k_cycle_next(uint32_t cur_k)
+{
+    uint32_t i;
+    for (i = 0u; i < ZF_WB_K_PRESET_COUNT; ++i) {
+        if ((uint32_t)k_wb_k_presets[i] > cur_k) {
+            return (uint32_t)k_wb_k_presets[i];
+        }
+    }
+    return 0u;
+}
+
+static uint32_t edit_wb_k(uint32_t cur_k, uint64_t edits)
+{
+    return wb_k_step(cur_k, edit_delta(edits, EDIT_WBK, 4u));
 }
 
 static uint32_t edit_slot(const ZfPluginState *st, uint64_t edits)
@@ -2449,6 +2505,7 @@ static int32_t ZF_COLD select_slot_batch_locked(ZfPluginState *st, uint32_t slot
     }
 
     if (slot_1based == 0u) {
+        __atomic_store_n(&st->wb_r13.target_k, 0u, __ATOMIC_RELEASE);
         z8_ctl_disable(&zf_sync()->ctl);
         mirror_ctl_state(st);
         st->owned_buf_obj = (void *)0;
@@ -2489,6 +2546,7 @@ static int32_t ZF_COLD select_slot_batch_locked(ZfPluginState *st, uint32_t slot
         if (load_slot_recipe_locked(st, slot)) {
             st->active_slot_has_rcp = 1u;
         } else {
+            __atomic_store_n(&st->wb_r13.target_k, 0u, __ATOMIC_RELEASE);
             tuning_reset_sliders(&st->tuning);
             st->tuning_hash = 0u;
             st->active_slot_has_rcp = 0u;
@@ -2508,6 +2566,11 @@ static int32_t ZF_COLD select_slot_batch_locked(ZfPluginState *st, uint32_t slot
     if (edits) {
         st->strength_pct = edit_values(&st->tuning, st->strength_pct, edits);
         st->tuning_hash = zf_tuning_hash(&st->tuning);
+        if (edits >> EDIT_WBK) {
+            __atomic_store_n(&st->wb_r13.target_k,
+                             (uint16_t)edit_wb_k(st->wb_r13.target_k, edits),
+                             __ATOMIC_RELEASE);
+        }
         publish_preview(st, st->tuning, st->strength_pct);
     }
 
@@ -2962,10 +3025,11 @@ static int ZF_COLD load_slot_recipe_locked(ZfPluginState *st, const ZfLutSlot *s
     char rcp_path[52];
     uint32_t got = 0u, pos = 0u;
     int fd, saw_magic = 0;
-    uint32_t r_str = 100u, r_mist = 0u, r_grain = 0u, r_leak = 0u, r_date = 0u;
+    uint32_t r_str = 100u, r_mist = 0u, r_grain = 0u, r_leak = 0u, r_date = 0u, r_wb_k = 0u;
     ZfLookTuning rt;
 
     if (!slot || !slot->valid) return 0;
+    st->wb_r13.rcp_k = 0u;
     rt.recipe_mode = st->tuning.recipe_mode;
     tuning_reset_sliders(&rt);
 
@@ -3002,6 +3066,10 @@ static int ZF_COLD load_slot_recipe_locked(ZfPluginState *st, const ZfLutSlot *s
         else if (str_eq_prefix(line, "CHROME_BLUE=")) rt.chrome_blue = (uint8_t)parse_i32_clamped(line + 12, 0, 0, 2);
         else if (str_eq_prefix(line, "WB_RB=")) rt.wb_rb = (int8_t)parse_i32_clamped(line + 6, 0, -4, 4);
         else if (str_eq_prefix(line, "WB_GM=")) rt.wb_gm = (int8_t)parse_i32_clamped(line + 6, 0, -4, 4);
+        else if (str_eq_prefix(line, "WB_K=")) {
+            uint32_t kv = parse_u32_ascii(line + 5, 0u);
+            r_wb_k = (kv >= ZF_WB_K_MIN && kv <= ZF_WB_K_MAX) ? kv : 0u;
+        }
     }
 
     if (!saw_magic) return 0;
@@ -3025,6 +3093,8 @@ static int ZF_COLD load_slot_recipe_locked(ZfPluginState *st, const ZfLutSlot *s
     zf_lut_sync_leak_picker_rows();
     st->tuning = rt;
     st->tuning_hash = zf_tuning_hash(&st->tuning);
+    st->wb_r13.rcp_k = (uint16_t)r_wb_k;
+    __atomic_store_n(&st->wb_r13.target_k, (uint16_t)r_wb_k, __ATOMIC_RELEASE);
     format_strength_strings(st);
     st->rcp_load_count = st->rcp_load_count + 1u;
     st->rcp_last_rc = 0;
@@ -3049,7 +3119,7 @@ static void ZF_COLD save_slot_recipe_locked(ZfPluginState *st, uint32_t slot_1ba
     make_rcp_path(st->slots[slot_1based - 1u].path, rcp_path);
 
     if (st->strength_pct == 100u && m == 0u && g == 0u && lk == 0u && dt == 0u &&
-        tuning_is_neutral(&st->tuning)) {
+        st->wb_r13.target_k == 0u && tuning_is_neutral(&st->tuning)) {
         if (st->active_slot_has_rcp) {
             (void)ZF_FILE_DELETE(rcp_path);
             st->active_slot_has_rcp = 0u;
@@ -3083,6 +3153,10 @@ static void ZF_COLD save_slot_recipe_locked(ZfPluginState *st, uint32_t slot_1ba
     p = append_i32_dec(buf, p, sizeof(buf), (int32_t)st->tuning.wb_rb);
     p = str_append(buf, p, sizeof(buf), "\nWB_GM=");
     p = append_i32_dec(buf, p, sizeof(buf), (int32_t)st->tuning.wb_gm);
+    if (st->wb_r13.target_k != 0u) {
+        p = str_append(buf, p, sizeof(buf), "\nWB_K=");
+        p = append_u64_dec(buf, p, sizeof(buf), (uint64_t)st->wb_r13.target_k);
+    }
     p = str_append(buf, p, sizeof(buf), "\n");
 
     wrc = zf_write_file(rcp_path, buf, p, &wrote, -51);
@@ -3734,14 +3808,14 @@ static uint32_t __attribute__((noinline)) append_i32_dec(char *dst, uint32_t pos
 }
 
 #if ZF_WB_DIAG_R13
-/* R13: manual WB13 diagnostic exporter (read-only on camera properties; preserves WB12_*.LOG). */
+/* R14: manual WB14 diagnostic exporter (read-only on camera properties; preserves WB12/WB13 logs). */
 int32_t ZF_COLD zf_lut_export_diag_log(void)
 {
     ZfPluginState *st = zf_lut_state();
     const ZfStubState *stub = zf_stub_state();
     __attribute__((aligned(64))) char buf[256];
-    char path[] = "A:\\LUT\\WB13_00.LOG";
-    uint64_t args[20];
+    char path[] = "A:\\LUT\\WB14_00.LOG";
+    uint64_t args[22];
     uint32_t n, p, wrote = 0u;
     int rc = -41;
 
@@ -3766,23 +3840,25 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
     args[5]  = st->wb_r13.orig_mode;
     args[6]  = st->wb_r13.orig_auto;
     args[7]  = st->wb_r13.orig_k;
-    args[8]  = st->wb_r13.rb_mode;
-    args[9]  = st->wb_r13.rb_auto;
-    args[10] = st->wb_r13.rb_k;
-    args[11] = st->wb_r13.applied;
-    args[12] = st->wb_r13.locked;
-    args[13] = st->wb_r13.changed_mask;
-    args[14] = st->wb_r13.last_op;
-    args[15] = st->wb_r13.last_rc;
-    args[16] = st->wb_r13.apply_count;
-    args[17] = st->wb_r13.restore_count;
-    args[18] = st->wb_r13.skip_count;
-    args[19] = st->wb_r13.error_count;
+    args[8]  = st->wb_r13.target_k;
+    args[9]  = st->wb_r13.applied_k;
+    args[10] = st->wb_r13.rb_mode;
+    args[11] = st->wb_r13.rb_auto;
+    args[12] = st->wb_r13.rb_k;
+    args[13] = st->wb_r13.applied;
+    args[14] = st->wb_r13.locked;
+    args[15] = st->wb_r13.changed_mask;
+    args[16] = st->wb_r13.last_op;
+    args[17] = st->wb_r13.last_rc;
+    args[18] = st->wb_r13.apply_count;
+    args[19] = st->wb_r13.restore_count;
+    args[20] = st->wb_r13.skip_count;
+    args[21] = st->wb_r13.error_count;
     p = mini_fmt(buf, sizeof(buf),
-        "ZF_WB_R13=1\n"
+        "ZF_WB_R14=1\n"
         "LIVE=%u/%u/%u/%u\n"
         "ORIG=%u/%u/%u/%u\n"
-        "TARGET=7/5600\n"
+        "TGT=%u/%u\n"
         "RB=%u/%u/%u\n"
         "STATE=%u/%u/%u/%u/%u\n"
         "CNT=%u/%u/%u/%u\n",
@@ -4445,16 +4521,16 @@ enum {
     ZF_WB_RC_SKIP_LOCKED = 11
 };
 
-static int ZF_COLD wb_r13_is_pacific_mist(const ZfPluginState *st)
+static uint32_t ZF_COLD wb_r13_want_k(const ZfPluginState *st)
 {
+    uint32_t k;
     if (st->tuning.recipe_mode == 0u ||
         st->active_slot == 0u || st->active_slot > st->slot_count ||
-        !st->slots[st->active_slot - 1u].valid ||
-        st->active_slot_has_rcp == 0u) {
-        return 0;
+        !st->slots[st->active_slot - 1u].valid) {
+        return 0u;
     }
-    return str_eq_ci(path_basename_ci(st->slots[st->active_slot - 1u].path),
-                     "22_Pacific_Mist.z8c");
+    k = (uint32_t)st->wb_r13.target_k;
+    return (k >= ZF_WB_K_MIN && k <= ZF_WB_K_MAX) ? k : 0u;
 }
 
 static int ZF_COLD wb_r13_shutter_busy(const ZfPluginState *st)
@@ -4505,17 +4581,21 @@ static void ZF_COLD wb_r13_sample_rb(ZfPluginState *st)
     st->wb_r13.rb_k    = fw_prop_get(ZF_PROP_WB_KELVIN);
 }
 
-/* R13: called ONLY under loader_lock from normal task contexts (Release worker / UI menu).
+/* R14: general per-LUT native WB Kelvin override & restore.
+ * Called ONLY under loader_lock from normal task contexts (Release worker / UI menu).
  * Never called from boot, rescan, Fn open, LV tick, ISR, or capture paths. */
 static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
 {
-    int want = wb_r13_is_pacific_mist(st);
+    uint32_t want_k = wb_r13_want_k(st);
 
-    if ((!want && !st->wb_r13.applied) || (want && !allow_apply)) {
+    if ((!want_k && !st->wb_r13.applied) || (want_k && !allow_apply && !st->wb_r13.applied)) {
         return;
     }
-    if (want && st->wb_r13.applied) {
+    if (want_k && st->wb_r13.applied && st->wb_r13.applied_k == want_k) {
         st->wb_r13.skip_count = st->wb_r13.skip_count + 1u;
+        return;
+    }
+    if (want_k && !allow_apply) {
         return;
     }
     if (st->wb_r13.locked) {
@@ -4531,7 +4611,7 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
         return;
     }
 
-    if (want) {
+    if (want_k) {
         uint32_t cur_m = 0u, cur_a = 0u, cur_k = 0u;
         uint32_t m_rb, k_rb;
         uint8_t chg = 0u;
@@ -4560,13 +4640,14 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
             st->wb_r13.saved     = 1u;
             st->wb_r13.changed_mask = 0u;
         }
-        if (cur_m == ZF_WB_MODE_KELVIN && cur_k == ZF_WB_R13_TARGET_K) {
+        if (cur_m == ZF_WB_MODE_KELVIN && cur_k == want_k) {
             st->wb_r13.rb_mode = cur_m;
             st->wb_r13.rb_auto = cur_a;
             st->wb_r13.rb_k    = cur_k;
             st->wb_r13.applied = 1u;
+            st->wb_r13.applied_k = (uint16_t)want_k;
             st->wb_r13.last_op = ZF_WB_OP_APPLY;
-            st->wb_r13.last_rc = ZF_WB_RC_ALREADY;
+            st->wb_r13.last_rc = st->wb_r13.changed_mask ? ZF_WB_RC_OK : ZF_WB_RC_ALREADY;
             st->wb_r13.apply_count = st->wb_r13.apply_count + 1u;
             return;
         }
@@ -4578,9 +4659,10 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
                     (void)fw_prop_set(ZF_PROP_WB_MODE, cur_m);
                 }
                 wb_r13_sample_rb(st);
-                st->wb_r13.saved = 0u;
-                st->wb_r13.applied = 0u;
-                st->wb_r13.changed_mask = 0u;
+                if (!st->wb_r13.applied) {
+                    st->wb_r13.saved = 0u;
+                    st->wb_r13.changed_mask = 0u;
+                }
                 st->wb_r13.locked = 1u;
                 st->wb_r13.last_op = ZF_WB_OP_APPLY;
                 st->wb_r13.last_rc = ZF_WB_RC_ERR_SET_MODE;
@@ -4589,11 +4671,11 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
             }
             chg |= ZF_WB_CHG_MODE;
         }
-        if (cur_k != ZF_WB_R13_TARGET_K) {
-            uint32_t ok = fw_prop_set(ZF_PROP_WB_KELVIN, ZF_WB_R13_TARGET_K);
+        if (cur_k != want_k) {
+            uint32_t ok = fw_prop_set(ZF_PROP_WB_KELVIN, want_k);
             k_rb = fw_prop_get(ZF_PROP_WB_KELVIN);
             m_rb = fw_prop_get(ZF_PROP_WB_MODE);
-            if (!ok || k_rb != ZF_WB_R13_TARGET_K || m_rb != ZF_WB_MODE_KELVIN) {
+            if (!ok || k_rb != want_k || m_rb != ZF_WB_MODE_KELVIN) {
                 if (k_rb != cur_k) {
                     (void)fw_prop_set(ZF_PROP_WB_KELVIN, cur_k);
                 }
@@ -4604,9 +4686,10 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
                     (void)fw_prop_set(ZF_PROP_WB_AUTO, cur_a);
                 }
                 wb_r13_sample_rb(st);
-                st->wb_r13.saved = 0u;
-                st->wb_r13.applied = 0u;
-                st->wb_r13.changed_mask = 0u;
+                if (!st->wb_r13.applied) {
+                    st->wb_r13.saved = 0u;
+                    st->wb_r13.changed_mask = 0u;
+                }
                 st->wb_r13.locked = 1u;
                 st->wb_r13.last_op = ZF_WB_OP_APPLY;
                 st->wb_r13.last_rc = ZF_WB_RC_PARTIAL_RB;
@@ -4616,7 +4699,7 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
             chg |= ZF_WB_CHG_KELVIN;
         }
         wb_r13_sample_rb(st);
-        if (st->wb_r13.rb_mode != ZF_WB_MODE_KELVIN || st->wb_r13.rb_k != ZF_WB_R13_TARGET_K) {
+        if (st->wb_r13.rb_mode != ZF_WB_MODE_KELVIN || st->wb_r13.rb_k != want_k) {
             if ((chg & ZF_WB_CHG_KELVIN) != 0u) {
                 (void)fw_prop_set(ZF_PROP_WB_KELVIN, cur_k);
             }
@@ -4624,35 +4707,39 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
                 (void)fw_prop_set(ZF_PROP_WB_MODE, cur_m);
             }
             wb_r13_sample_rb(st);
-            st->wb_r13.saved = 0u;
-            st->wb_r13.applied = 0u;
-            st->wb_r13.changed_mask = 0u;
+            if (!st->wb_r13.applied) {
+                st->wb_r13.saved = 0u;
+                st->wb_r13.changed_mask = 0u;
+            }
             st->wb_r13.locked = 1u;
             st->wb_r13.last_op = ZF_WB_OP_APPLY;
             st->wb_r13.last_rc = ZF_WB_RC_ERR_VERIFY;
             st->wb_r13.error_count = st->wb_r13.error_count + 1u;
             return;
         }
-        st->wb_r13.changed_mask = chg;
+        st->wb_r13.changed_mask |= chg;
         st->wb_r13.applied = 1u;
+        st->wb_r13.applied_k = (uint16_t)want_k;
         st->wb_r13.last_op = ZF_WB_OP_APPLY;
         st->wb_r13.last_rc = ZF_WB_RC_OK;
         st->wb_r13.apply_count = st->wb_r13.apply_count + 1u;
         return;
     }
 
-    /* Restore path (!want && st->wb_r13.applied) */
+    /* Restore path (!want_k && st->wb_r13.applied) */
     {
         uint32_t now_m = 0u, now_a = 0u, now_k = 0u;
-        int do_k, do_m, partial_manual;
+        int do_k, do_m, skip_k_same, partial_manual;
 
         if (!st->wb_r13.saved) {
             st->wb_r13.applied = 0u;
+            st->wb_r13.applied_k = 0u;
             return;
         }
         if (st->wb_r13.changed_mask == 0u) {
             wb_r13_sample_rb(st);
             st->wb_r13.applied = 0u;
+            st->wb_r13.applied_k = 0u;
             st->wb_r13.saved = 0u;
             st->wb_r13.last_op = ZF_WB_OP_RESTORE;
             st->wb_r13.last_rc = ZF_WB_RC_ALREADY;
@@ -4666,11 +4753,12 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
             st->wb_r13.error_count = st->wb_r13.error_count + 1u;
             return;
         }
-        if (now_m == ZF_WB_MODE_KELVIN && now_k != ZF_WB_R13_TARGET_K) {
+        if (now_m == ZF_WB_MODE_KELVIN && now_k != st->wb_r13.applied_k) {
             st->wb_r13.rb_mode = now_m;
             st->wb_r13.rb_auto = now_a;
             st->wb_r13.rb_k    = now_k;
             st->wb_r13.applied = 0u;
+            st->wb_r13.applied_k = 0u;
             st->wb_r13.saved = 0u;
             st->wb_r13.changed_mask = 0u;
             st->wb_r13.last_op = ZF_WB_OP_RESTORE;
@@ -4678,19 +4766,23 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
             st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
             return;
         }
+        skip_k_same = (now_k == st->wb_r13.orig_k) ? 1 : 0;
         do_k = ((st->wb_r13.changed_mask & ZF_WB_CHG_KELVIN) != 0u &&
-                now_k == ZF_WB_R13_TARGET_K) ? 1 : 0;
+                now_k == st->wb_r13.applied_k && !skip_k_same) ? 1 : 0;
         do_m = ((st->wb_r13.changed_mask & ZF_WB_CHG_MODE) != 0u &&
                 now_m == ZF_WB_MODE_KELVIN) ? 1 : 0;
         if (!do_k && !do_m) {
+            int already = (skip_k_same &&
+                ((st->wb_r13.changed_mask & ZF_WB_CHG_MODE) == 0u || now_m == st->wb_r13.orig_mode)) ? 1 : 0;
             st->wb_r13.rb_mode = now_m;
             st->wb_r13.rb_auto = now_a;
             st->wb_r13.rb_k    = now_k;
             st->wb_r13.applied = 0u;
+            st->wb_r13.applied_k = 0u;
             st->wb_r13.saved = 0u;
             st->wb_r13.changed_mask = 0u;
             st->wb_r13.last_op = ZF_WB_OP_RESTORE;
-            st->wb_r13.last_rc = ZF_WB_RC_MANUAL_KEEP;
+            st->wb_r13.last_rc = already ? ZF_WB_RC_ALREADY : ZF_WB_RC_MANUAL_KEEP;
             st->wb_r13.restore_count = st->wb_r13.restore_count + 1u;
             return;
         }
@@ -4743,6 +4835,7 @@ static void ZF_COLD wb_r13_sync_locked(ZfPluginState *st, int allow_apply)
         }
         partial_manual = ((st->wb_r13.changed_mask & ZF_WB_CHG_MODE) != 0u && !do_m) ? 1 : 0;
         st->wb_r13.applied = 0u;
+        st->wb_r13.applied_k = 0u;
         st->wb_r13.saved = 0u;
         st->wb_r13.changed_mask = 0u;
         st->wb_r13.last_op = ZF_WB_OP_RESTORE;
@@ -4765,12 +4858,24 @@ void ZF_COLD zf_lut_tuning_cycle_row(uint32_t row_idx)
     case 5u: st->tuning.wb_rb       = (st->tuning.wb_rb >= 4)       ? -4 : (int8_t)(st->tuning.wb_rb + 1); break;
     case 6u: st->tuning.wb_gm       = (st->tuning.wb_gm >= 4)       ? -4 : (int8_t)(st->tuning.wb_gm + 1); break;
     case 7u:
+        if (st->tuning.recipe_mode != 0u && st->active_slot > 0u) {
+            uint32_t next_k = wb_k_cycle_next(st->wb_r13.target_k);
+            __atomic_store_n(&st->wb_r13.target_k, (uint16_t)next_k, __ATOMIC_RELEASE);
+            wb_r13_sync_locked(st, 1);
+            st->rcp_dirty = 1u;
+            mark_cfg_dirty_debounced(st);
+        }
+        zf_lut_tuning_format_all();
+        unlock_loader(st);
+        return;
+    case 8u:
         if (st->tuning.recipe_mode == 0u) {
             st->tuning.recipe_mode = 1u;
             if (st->active_slot > 0u && st->active_slot <= st->slot_count) {
                 if (load_slot_recipe_locked(st, &st->slots[st->active_slot - 1u])) {
                     st->active_slot_has_rcp = 1u;
                 } else {
+                    __atomic_store_n(&st->wb_r13.target_k, 0u, __ATOMIC_RELEASE);
                     st->active_slot_has_rcp = 0u;
                 }
                 rebake_tuning_locked(st);
@@ -4800,6 +4905,8 @@ void ZF_COLD zf_lut_tuning_reset_all(void)
     zf_lut_ensure_defaults();
     if (!try_lock_loader(st)) return;
     tuning_reset_sliders(&st->tuning);
+    __atomic_store_n(&st->wb_r13.target_k, 0u, __ATOMIC_RELEASE);
+    wb_r13_sync_locked(st, 0);
     rebake_tuning_locked(st);
     st->rcp_dirty = 1u;
     mark_cfg_dirty_debounced(st);
@@ -5151,9 +5258,9 @@ static uint32_t hud_append_i32_signed(char *dst, uint32_t pos, uint32_t cap, int
 
 static void ZF_COLD format_live_hud_text(ZfPluginState *st)
 {
-    static const char *const k_names[9] = {
+    static const char *const k_names[10] = {
         "LUT", "STRENGTH", "HIGHLIGHT", "SHADOW",
-        "COLOUR", "CHROME", "CHR BLUE", "WB R/B", "WB G/M",
+        "COLOUR", "CHROME", "CHR BLUE", "WB R/B", "WB G/M", "WB KELVIN",
     };
     static const char *const k_lvl[3] = { "OFF", "WEAK", "STRONG" };
     uint32_t r;
@@ -5164,7 +5271,7 @@ static void ZF_COLD format_live_hud_text(ZfPluginState *st)
     ZfPluginSync *sy = zf_sync();
     if (!__atomic_exchange_n(&sy->hud_dirty, 0u, __ATOMIC_ACQ_REL)) return;
     r = st->live_hud_row;
-    if (r >= 9u) r = 0u;
+    if (r >= 10u) r = 0u;
     int locked = try_lock_loader(st);
     HudValues v;
     uint32_t pct;
@@ -5182,7 +5289,7 @@ static void ZF_COLD format_live_hud_text(ZfPluginState *st)
     uint64_t edits = __atomic_load_n(&sy->edits, __ATOMIC_ACQUIRE);
     pct = edit_values(&v.t, pct, edits);
     p = zf_append_u64_dec(buf, p, cap, (uint64_t)(r + 1u));
-    p = zf_str_append(buf, p, cap, "/9 ");
+    p = zf_str_append(buf, p, cap, "/10 ");
     p = zf_str_append(buf, p, cap, k_names[r]);
 
     if (r == 0u) {
@@ -5210,14 +5317,26 @@ static void ZF_COLD format_live_hud_text(ZfPluginState *st)
         p = zf_str_append(buf, p, cap, "% >");
     } else {
         p = zf_str_append(buf, p, cap, ": < ");
-        switch (r) {
-        case 2u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.highlight); break;
-        case 3u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.shadow); break;
-        case 4u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.color); break;
-        case 5u: p = zf_str_append(buf, p, cap, k_lvl[v.t.chrome < 3u ? v.t.chrome : 0u]); break;
-        case 6u: p = zf_str_append(buf, p, cap, k_lvl[v.t.chrome_blue < 3u ? v.t.chrome_blue : 0u]); break;
-        case 7u: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.wb_rb); break;
-        default: p = hud_append_i32_signed(buf, p, cap, (int32_t)v.t.wb_gm); break;
+        if (r == 9u) {
+            uint32_t active = __atomic_load_n(&st->active_slot, __ATOMIC_ACQUIRE);
+            uint32_t rm = __atomic_load_n(&st->tuning.recipe_mode, __ATOMIC_ACQUIRE);
+            if (!active || !rm) {
+                p = zf_str_append(buf, p, cap, "OFF");
+            } else {
+                uint32_t k = edit_wb_k(__atomic_load_n(&st->wb_r13.target_k, __ATOMIC_ACQUIRE), edits);
+                if (k == 0u) {
+                    p = zf_str_append(buf, p, cap, "OFF");
+                } else {
+                    p = zf_append_u64_dec(buf, p, cap, (uint64_t)k);
+                    p = zf_str_append(buf, p, cap, "K");
+                }
+            }
+        } else {
+            int32_t value = ((const int8_t *)&v.t)[r - 2u];
+            if (r == 5u || r == 6u)
+                p = zf_str_append(buf, p, cap, k_lvl[(uint32_t)value < 3u ? (uint32_t)value : 0u]);
+            else
+                p = hud_append_i32_signed(buf, p, cap, value);
         }
         p = zf_str_append(buf, p, cap, " >");
     }
@@ -5268,8 +5387,8 @@ int zf_lut_get_live_hud_info(uint32_t *out_gen, char *out_text, uint32_t out_cap
 static void queue_edit(ZfPluginState *st, uint32_t shift, int32_t step)
 {
     ZfPluginSync *sy = zf_sync();
-    uint32_t bits = shift == EDIT_SLOT ? 16u : (shift == EDIT_STRENGTH ? 9u : 5u);
-    int32_t limit = shift == EDIT_SLOT ? 32767 : (shift == EDIT_STRENGTH ? 100 : 8);
+    uint32_t bits = shift == EDIT_SLOT ? 16u : (shift == EDIT_STRENGTH ? 9u : (shift == EDIT_WBK ? 4u : 5u));
+    int32_t limit = shift == EDIT_SLOT ? 32767 : (shift == EDIT_STRENGTH ? 100 : (shift == EDIT_WBK ? 7 : 8));
     uint64_t mask = ((1ull << bits) - 1ull) << shift;
     uint64_t cur = __atomic_load_n(&sy->edits, __ATOMIC_RELAXED), next;
     __atomic_store_n(&st->edit_ticks, read_cntvct_el0(), __ATOMIC_RELEASE);
@@ -5277,7 +5396,16 @@ static void queue_edit(ZfPluginState *st, uint32_t shift, int32_t step)
         int32_t v = bounded(edit_delta(cur, shift, bits) + step, -limit, limit);
         /* Do not accumulate invisible overshoot at either end of a slider.
          * A pending slot may load another .rcp, so keep its edits relative. */
-        if (shift <= EDIT_STRENGTH && !(cur >> EDIT_SLOT)) {
+        if (shift == EDIT_WBK && !(cur & EDIT_SLOT_MASK)) {
+            uint32_t ck = __atomic_load_n(&st->wb_r13.target_k, __ATOMIC_ACQUIRE);
+            for (int32_t ki = 0; ki < (int32_t)ZF_WB_K_PRESET_COUNT; ++ki) {
+                if ((uint32_t)k_wb_k_presets[ki] == ck) {
+                    v = bounded(v, -ki, (int32_t)ZF_WB_K_PRESET_COUNT - 1 - ki);
+                    break;
+                }
+            }
+        }
+        if (shift <= EDIT_STRENGTH && !(cur & EDIT_SLOT_MASK)) {
             uint32_t i = shift / 5u;
             HudValues base;
             base.bits = __atomic_load_n(&st->hud_fit_preview, __ATOMIC_ACQUIRE);
@@ -5309,12 +5437,13 @@ static inline __attribute__((always_inline)) void apply_controls_locked(ZfPlugin
     ZfPluginSync *sy = zf_sync();
     uint64_t edits = __atomic_load_n(&sy->edits, __ATOMIC_ACQUIRE);
     if (!edits || !edits_ready(st)) return;
-    if ((edits >> EDIT_SLOT) && !st->scan_attempted) {
+    if ((edits & EDIT_SLOT_MASK) && !st->scan_attempted) {
         (void)scan_cards_locked(st);
         return; /* scan may itself reload a changed LUT */
     }
     if (!__atomic_compare_exchange_n(&sy->edits, &edits, 0ull, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    uint32_t previous_slot = st->active_slot;
     uint32_t old_pct = st->strength_pct, target = edit_slot(st, edits);
     ZfLookTuning old = st->tuning;
     uint32_t had_rcp = st->active_slot_has_rcp;
@@ -5342,9 +5471,15 @@ static inline __attribute__((always_inline)) void apply_controls_locked(ZfPlugin
         } else if (pct != old_pct) {
             set_strength_locked(st, pct);
             if (st->strength_pct != pct) rc = -1;
-        } else {
+        } else if (!target || !(edits >> EDIT_WBK)) {
             goto done;
         }
+    }
+    if (!rc && target && target == previous_slot && (edits >> EDIT_WBK) &&
+        st->tuning.recipe_mode != 0u) {
+        uint32_t next_k = edit_wb_k(st->wb_r13.target_k, edits);
+        __atomic_store_n(&st->wb_r13.target_k, (uint16_t)next_k, __ATOMIC_RELEASE);
+        wb_r13_sync_locked(st, 1);
     }
     if (rc) {
         st->strength_pct = old_pct;
@@ -5761,12 +5896,12 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
             st->live_hud_open = 0u;
         } else if (press0 & ZF_BTN0_UP) {
             uint32_t row = st->live_hud_row;
-            st->live_hud_row = (row == 0u) ? 8u : (row - 1u);
+            st->live_hud_row = (row == 0u) ? 9u : (row - 1u);
             st->hud_last_frame = st->hits_lv_calls;
             __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
         } else if (press0 & ZF_BTN0_DOWN) {
             uint32_t row = st->live_hud_row;
-            st->live_hud_row = (row >= 8u) ? 0u : (row + 1u);
+            st->live_hud_row = (row >= 9u) ? 0u : (row + 1u);
             st->hud_last_frame = st->hits_lv_calls;
             __atomic_store_n(&sy->hud_dirty, 1u, __ATOMIC_RELEASE);
         } else if (press0 & (ZF_BTN0_LEFT | ZF_BTN0_RIGHT)) {
@@ -5781,6 +5916,10 @@ void *zf_lut_on_raw_mcu(const void *raw_52b, void *filtered_52b)
                 st->hits_shortcut_strength = st->hits_shortcut_strength + 1u;
             } else if (r <= 8u) {
                 queue_edit(st, (r - 2u) * 5u, step);
+            } else if (r == 9u && st->tuning.recipe_mode != 0u &&
+                       (st->active_slot != 0u ||
+                        (__atomic_load_n(&sy->edits, __ATOMIC_RELAXED) & EDIT_SLOT_MASK))) {
+                queue_edit(st, EDIT_WBK, step);
             }
         }
     }

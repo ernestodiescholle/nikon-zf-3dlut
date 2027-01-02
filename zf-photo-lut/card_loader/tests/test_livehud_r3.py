@@ -55,7 +55,7 @@ static void fit_mipu_grade_locked(ZfPluginState *s,const Z8Cube *p,uint8_t *buf,
  assert(buf==pool);
  if(inject){
   inject=0; s->live_hud_row=7;queue_edit(s,25,-1);format_live_hud_text(s);
-  assert(!strcmp(s->live_hud_text,"8/9 WB R/B: < +3 >"));
+  assert(!strcmp(s->live_hud_text,"8/10 WB R/B: < +3 >"));
   ticks+=370;
  }
  zf_mipu_fit_from_cube_fp(p,pct,&g_mipu_grade,buf+0x5a000);
@@ -68,7 +68,7 @@ static int select_slot_core_locked(ZfPluginState *s,unsigned slot,int recipe){
 void zf_lut_tuning_format_all(void){}
 '''
 c+=s[s.index('static int tuning_is_neutral('):s.index('static uint32_t append_signed_tuning(')]
-c+=s[s.index('/* R4: signed fields'):s.index('/* Atomically switch active LUT:')]
+c+=s[s.index('/* Signed fields'):s.index('/* Atomically switch active LUT:')]
 c+=r'''
 #define ZFLUT_ALLOC_BYTES sizeof(pool)
 #define ZFLUT_CACHE_OFFSET 0x36000u
@@ -130,7 +130,7 @@ int main(void){
   st->active_slot=10;st->strength_pct=100;st->tuning=(ZfLookTuning){.recipe_mode=1};st->tuning_hash=0;
   st->live_hud_open=1;st->live_hud_row=1;
   queue_edit(st,35,-10);format_live_hud_text(st);char buf[48];uint32_t gen;
-  assert(zf_lut_get_live_hud_info(&gen,buf,48)==1);assert(!strcmp(buf,"2/9 STRENGTH: < 90% >"));
+  assert(zf_lut_get_live_hud_info(&gen,buf,48)==1);assert(!strcmp(buf,"2/10 STRENGTH: < 90% >"));
   sy->hud_dirty=1;format_live_hud_text(st);assert(st->live_hud_gen==gen*2u);
   st->live_hud_gen++;assert(zf_lut_get_live_hud_info(&gen,buf,48)==-1);st->live_hud_gen++;
   ticks+=199;TICK();assert(!sy->control_job);
@@ -176,7 +176,7 @@ int main(void){
  sy->shutter_inh_applied=0;TICK();assert(sy->control_job);cb(&ticket);
  assert(st->tuning.wb_rb==3);
  static _Alignas(64) unsigned char color[3][720*480*2],alpha[3][720*480];
- ZfLiveHudOsdState h={0};ZfLiveHudDraw d={.visible=1,.gen=3,.text="2/9 STRENGTH: < 90% >"};
+ ZfLiveHudOsdState h={0};ZfLiveHudDraw d={.visible=1,.gen=3,.text="2/10 STRENGTH: < 90% >"};
  for(int i=0;i<60;i++){
  int k=i%3; ZfOsdBadgeSurface x={color[k],alpha[k],1440,720,480};
  unsigned off=370*720+148;memset(alpha[k],0,sizeof(alpha[k]));

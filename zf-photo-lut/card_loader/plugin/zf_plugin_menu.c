@@ -46,8 +46,8 @@
 #define ZF_STR_TUNE_TITLE     0x6500u
 #define ZF_STR_TUNE_SUMMARY   0x6501u
 #define ZF_STR_TUNE_SUBTITLE  0x6502u
-#define ZF_STR_TUNE_ROW_A     0x6510u /* 0x6510..0x6518: Look Tuning row bank A */
-#define ZF_STR_TUNE_ROW_B     0x6520u /* 0x6520..0x6528: Look Tuning row bank B */
+#define ZF_STR_TUNE_ROW_A     0x6510u /* 0x6510..0x6519: Look Tuning row bank A */
+#define ZF_STR_TUNE_ROW_B     0x6520u /* 0x6520..0x6529: Look Tuning row bank B */
 
 #define ZF_ITEM_3DLUT_ROW    0x5f00u
 #define ZF_ITEM_MIST_ROW     0x5f01u
@@ -71,7 +71,7 @@
 #define ZF_ITEM_MIST_OPT0    0x5f50u /* 0x5f50..0x5f59 */
 #define ZF_ITEM_GRAIN_OPT0   0x5f60u /* 0x5f60..0x5f66 */
 #define ZF_ITEM_LEAK_OPT0    0x5f70u /* 0x5f70..0x5f78 */
-#define ZF_ITEM_TUNE_OPT0    0x5f90u /* 0x5f90..0x5f98 */
+#define ZF_ITEM_TUNE_OPT0    0x5f90u /* 0x5f90..0x5f99 */
 
 #define ZF_LUT_PICKER_PID         0x061cu
 #define ZF_LUT_PICKER_PID_STOCK   0x061cu
@@ -581,8 +581,8 @@ void zf_lut_str_lookup_c(uint32_t lang_id, uint32_t str_id,
     } else if (str_id == ZF_STR_TUNE_SUMMARY) {
         if (st->tuning_sum_utf16[0] == 0u) zf_lut_tuning_format_all();
         ptr = st->tuning_sum_utf16;
-    } else if ((str_id >= ZF_STR_TUNE_ROW_A && str_id < ZF_STR_TUNE_ROW_A + 9u) ||
-               (str_id >= ZF_STR_TUNE_ROW_B && str_id < ZF_STR_TUNE_ROW_B + 9u)) {
+    } else if ((str_id >= ZF_STR_TUNE_ROW_A && str_id < ZF_STR_TUNE_ROW_A + 10u) ||
+               (str_id >= ZF_STR_TUNE_ROW_B && str_id < ZF_STR_TUNE_ROW_B + 10u)) {
         uint32_t ridx = (str_id >= ZF_STR_TUNE_ROW_B) ? (str_id - ZF_STR_TUNE_ROW_B) : (str_id - ZF_STR_TUNE_ROW_A);
         if (st->tuning_row_utf16[0][0] == 0u) zf_lut_tuning_format_all();
         ptr = st->tuning_row_utf16[ridx];
@@ -1012,7 +1012,7 @@ static void zf_tuning_picker_on_open(void *page)
     uint32_t i;
     zf_lut_ensure_defaults();
     zf_lut_tuning_format_all();
-    for (i = 0u; i < 9u; ++i) {
+    for (i = 0u; i < 10u; ++i) {
         st->tuning_rows[i].str0 = tuning_row_str_id(st, i);
     }
     if (ZF_MENU_IS_RESTORE() != 1) {
@@ -1038,21 +1038,21 @@ static void zf_tuning_picker_on_select(void *ctx)
     rows = *(const uint8_t *const *)(pt + 16u);
     total_rows = *(const uint16_t *)(pt + 32u);
     row_idx = scroll + cursor;
-    if (!rows || row_idx >= total_rows || total_rows > 9u) return;
+    if (!rows || row_idx >= total_rows || total_rows > 10u) return;
     item_id = *(const uint32_t *)(rows + row_idx * 44u + 24u);
 
-    if (row_idx < 8u) {
+    if (row_idx < 9u) {
         uint32_t old_id = tuning_row_str_id(st, row_idx);
         zf_lut_tuning_cycle_row(row_idx);
         st->tuning_row_alt[row_idx] ^= 1u;
-        refresh_menu_row_live((void *)(uintptr_t)page, st->tuning_rows, 9u,
+        refresh_menu_row_live((void *)(uintptr_t)page, st->tuning_rows, 10u,
                               row_idx, item_id, old_id, tuning_row_str_id(st, row_idx));
-    } else if (row_idx == 8u) {
+    } else if (row_idx == 9u) {
         uint32_t r, t;
-        uint32_t old_ids[7];
-        for (r = 0u; r < 7u; ++r) old_ids[r] = tuning_row_str_id(st, r);
+        uint32_t old_ids[8];
+        for (r = 0u; r < 8u; ++r) old_ids[r] = tuning_row_str_id(st, r);
         zf_lut_tuning_reset_all();
-        for (r = 0u; r < 7u; ++r) {
+        for (r = 0u; r < 8u; ++r) {
             uint32_t rid_item = ZF_ITEM_TUNE_OPT0 + r;
             uint32_t new_id;
             uint8_t *row_w;
@@ -1409,7 +1409,7 @@ void zf_lut_attach_native_menu(void)
     zf_lut_rebuild_picker_rows();
     build_simple_picker(&st->tuning_pt, st->tuning_rows, st->tuning_evgs,
                         zf_tuning_picker_header, zf_tuning_picker_evg_stay,
-                        ZF_STR_TUNE_ROW_A, ZF_ITEM_TUNE_OPT0, 9u);
+                        ZF_STR_TUNE_ROW_A, ZF_ITEM_TUNE_OPT0, 10u);
     build_simple_picker(&st->mist_pt, st->mist_rows, st->mist_evgs,
                         zf_mist_picker_header, zf_mist_picker_evg,
                         ZF_STR_MIST_OPT_BASE, ZF_ITEM_MIST_OPT0, ZF_PHOTO_FX_MIST_COUNT);
