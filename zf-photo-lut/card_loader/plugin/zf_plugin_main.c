@@ -3665,12 +3665,15 @@ static uint32_t __attribute__((noinline)) append_u64_hex(char *dst, uint32_t pos
     return pos;
 }
 
+#define ZF_WB_DIAG_R12 1
+#if !ZF_WB_DIAG_R12
 static uint64_t cycles_to_us(uint64_t cyc, uint64_t freq)
 {
     if (freq == 0ull) return 0ull;
     return (cyc / freq) * 1000000ull + ((cyc % freq) * 1000000ull) / freq;
 }
 
+#endif
 static uint32_t __attribute__((noinline)) append_i32_dec(char *dst, uint32_t pos, uint32_t cap, int32_t v);
 
 static uint32_t __attribute__((noinline)) mini_fmt(char *buf, uint32_t cap, const char *fmt, const uint64_t *args)
@@ -3711,6 +3714,56 @@ static uint32_t __attribute__((noinline)) append_i32_dec(char *dst, uint32_t pos
     return append_u64_dec(dst, pos, cap, (uint64_t)(uint32_t)v);
 }
 
+#if ZF_WB_DIAG_R12
+/* C3.01 WB quick panel reads these four properties in 0x4045f24c.
+ * The last feeds the 31-entry Kelvin lookup in 0x404ece00. It can be
+ * a remembered preset even while Auto is active. Log raw values only. */
+int32_t ZF_COLD zf_lut_export_diag_log(void)
+{
+    ZfPluginState *st = zf_lut_state();
+    const ZfStubState *stub = zf_stub_state();
+    __attribute__((aligned(64))) char buf[192];
+    char path[] = "A:\\LUT\\WB12_00.LOG";
+    uint64_t sample[4];
+    uint32_t n, p, wrote = 0u;
+    int rc = -41;
+
+    zf_lut_ensure_defaults();
+    if (!try_lock_loader(st)) return -1;
+    if (fw_prop_get(ZF_PROP_SHOOT_MODE) || fw_prop_get(ZF_PROP_BW_MODE)) goto done;
+    if (st->cfg_path[0] == 'B' || stub->loaded_path[0] == 'B') path[0] = 'B';
+    for (n = st->diag_export_count; n < 100u; ++n) {
+        path[12] = (char)('0' + n / 10u);
+        path[13] = (char)('0' + n % 10u);
+        int fd = zf_open_ro(path);
+        if (fd < 0) break;
+        zf_close(fd);
+    }
+    if (n == 100u) goto done;
+    sample[0] = fw_prop_get(0x07000502u);
+    sample[1] = fw_prop_get(0x07000503u);
+    sample[2] = fw_prop_get(0x07000510u);
+    sample[3] = fw_prop_get(0x07000515u);
+    if (sample[0] != fw_prop_get(0x07000502u)) goto done;
+    p = mini_fmt(buf, sizeof(buf),
+        "ZF_WB_R12=1\nMODE_RAW=%u\nAUTO_RAW=%u\nSUB_510_RAW=%u\nK_PRESET_RAW=%u\n", sample);
+    if (!p || p >= sizeof(buf)-1u) goto done;
+    /* Create once. Never use zf_write_file here: it deletes before opening. */
+    dcache_civac_range(buf, sizeof(buf));
+    int fd = ZF_FILE_OPEN(path, 0x101u, 0x20u);
+    if (fd < 0) goto done;
+    rc = (ZF_FILE_WRITE(fd, buf, p, &wrote) < 0 || wrote != p) ? -42 : 0;
+    zf_close(fd);
+    if (!rc) st->diag_export_count = n + 1u;
+done:
+    copy_str(st->diag_path, sizeof(st->diag_path), path);
+    st->diag_last_rc = rc;
+    st->diag_last_bytes = wrote;
+    st->diag_export_state = rc ? 2u : 1u;
+    unlock_loader(st);
+    return rc;
+}
+#else
 static uint32_t read_vol_u32_le(const volatile uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -4265,6 +4318,8 @@ int32_t ZF_COLD zf_lut_export_diag_log(void)
     unlock_loader(st);
     return 0;
 }
+
+#endif
 
 static void mark_cfg_dirty_debounced(ZfPluginState *st)
 {
